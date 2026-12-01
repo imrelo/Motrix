@@ -50,6 +50,10 @@ import type { MediaResolver } from '@core/media/ytdlp/media-resolver'
 import type { YtdlpFormatLister } from '@core/media/ytdlp/ytdlp-formats'
 import type { PluginHost } from '@core/plugin/host/plugin-host'
 import type { PluginRegistry } from '@core/plugin/plugin-registry'
+import {
+  makeResolveToHls,
+  type ResolveToHls,
+} from '@core/plugin/resolve-to-hls'
 import { handleCreateTask } from '@core/task/create-task-handler'
 import type { MediaFormatsParams, MediaFormatsResult } from '@motrix/mdxp'
 import { Notifications } from '@motrix/mdxp'
@@ -149,6 +153,16 @@ export interface BridgeRuntime {
   muxPipeline:
     | import('@core/bridge-receiver/pipelines/mux-pipeline').MuxPipeline
     | undefined
+  hlsPipeline?: import('@core/bridge-receiver/pipelines/hls-dash-pipeline').HlsDashPipeline
+  resolveToHls?: ResolveToHls
+  pauseMedia?: (
+    taskId: string,
+    pauseGid: (gid: string) => Promise<void>
+  ) => Promise<boolean>
+  resumeMedia?: (
+    taskId: string,
+    resumeGid: (gid: string) => Promise<void>
+  ) => Promise<boolean>
   /**
    * Tear down a coordinator-managed media task's in-flight run (segment
    * downloaders + ffmpeg + temp). Used by the remove path so removing a media
@@ -504,7 +518,9 @@ export async function bootstrapBridge(args: {
         args.ytdlpResolveMedia,
         origin
       )
+    const resolveToHls = makeResolveToHls(args.pluginRegistry, args.pluginHost)
     const receiver = new BridgeReceiver({
+      resolveToHls,
       mediaMetaStore: args.mediaMetaStore,
       getDefaultSaveDir: args.getDefaultSaveDir,
       resolveSaveDir: args.resolveSaveDir,
@@ -1020,6 +1036,11 @@ export async function bootstrapBridge(args: {
       degraded,
       shutdown: () => ownership.dispose(),
       muxPipeline: receiver.muxPipeline,
+      hlsPipeline: receiver.hlsPipeline,
+      resolveToHls,
+      pauseMedia: (taskId, pauseGid) => receiver.pauseMedia(taskId, pauseGid),
+      resumeMedia: (taskId, resumeGid) =>
+        receiver.resumeMedia(taskId, resumeGid),
       getMediaSegmentGids: (taskId: string) =>
         receiver.getMediaSegmentGids(taskId),
       cancelMedia: (taskId: string) => receiver.cancelMedia(taskId),
