@@ -3,6 +3,7 @@ import {
   mediaRequestHeaders,
   stripHopByHopHeaders,
 } from '@core/bridge-receiver/header-replay'
+import type { AdaptedResolvedHls } from '@core/bridge-receiver/pipelines/hls-dash-pipeline'
 import { ensureMediaExtension } from '@core/bridge-receiver/pipelines/media-final-name'
 import {
   type AdaptedMux,
@@ -23,6 +24,7 @@ import type { MediaResolver } from '@core/media/ytdlp/media-resolver'
 import type { HookAuditLog } from '@core/plugin/hooks/audit-log'
 import type { HookOrchestrator } from '@core/plugin/hooks/hook-orchestrator'
 import type { StagedMetadataOp } from '@core/plugin/hooks/staged-effects'
+import type { ResolveToHls } from '@core/plugin/resolve-to-hls'
 import type {
   AppliedDownloadProxyPolicyReader,
   AppliedDownloadProxySnapshot,
@@ -219,6 +221,8 @@ export interface CreateTaskDeps {
    *  resolution; a mux result without it is surfaced as an engine error
    *  rather than a doomed HTTP attempt. */
   dispatchMux?: (adapted: AdaptedMux) => Promise<{ taskId: string }>
+  resolveToHls?: ResolveToHls
+  dispatchHls?: (adapted: AdaptedResolvedHls) => Promise<{ taskId: string }>
   /** Re-adds a terminal BT task against its final layout with integrity
    * checking. Shell command handlers inject the existing reAddTask action. */
   reuseExistingBt?: (taskId: string) => Promise<void>
@@ -801,6 +805,43 @@ async function handleCreateTaskUnderAdmission(
       finalPath = path.join(effectiveSaveDir, finalName)
       diskPath = toTempPath(finalPath)
       params.filename = `${finalName}${INCOMPLETE_SUFFIX}`
+    }
+
+    // Chỉ tự resolve HLS cho một URL, giữ nguyên các lựa chọn yt-dlp tường minh.
+    const hlsUri = params.uris.length === 1 ? params.uris[0] : undefined
+    if (
+      hlsUri &&
+      opts.source !== 'bridge' &&
+      !req.mediaHeight &&
+      !req.parseAsVideo &&
+      !req.proxy?.trim() &&
+      deps.resolveToHls &&
+      deps.dispatchHls
+    ) {
+      const resolved = await deps.resolveToHls(hlsUri)
+      if (resolved) {
+        const titleBase = req.filename?.trim()
+          ? desiredName
+          : sanitizeFilename(resolved.title ?? '').trim()
+        const hlsFinalName = await deps.finalNamePicker.pick(
+          effectiveSaveDir,
+          ensureMediaExtension(
+            titleBase || desiredName,
+            resolved.container,
+            true
+          )
+        )
+        const result = await deps.dispatchHls({
+          taskId,
+          ...(waiting ? { createdAt: waiting.createdAt } : {}),
+          saveDir: effectiveSaveDir,
+          finalName: hlsFinalName,
+          sourceMeta: opts.sourceMeta ?? null,
+          receipt: opts.receipt,
+          resolved,
+        })
+        return { outcome: 'created', gid: result.taskId, taskId: result.taskId }
+      }
     }
 
     // Resolve desktop playback pages before the HTTP hooks. A direct media

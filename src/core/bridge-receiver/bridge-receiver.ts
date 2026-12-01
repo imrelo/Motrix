@@ -14,6 +14,7 @@ import type {
   MediaResolver,
 } from '@core/media/ytdlp/media-resolver'
 import { parseQualityHint } from '@core/media/ytdlp/quality-hint'
+import type { ResolveToHls } from '@core/plugin/resolve-to-hls'
 import type { MediaTaskCoordinator } from '@core/task/media-task-coordinator'
 import { admitHttpSource } from '@core/task/source-admission'
 import type { TaskManager } from '@core/task/task-manager'
@@ -108,6 +109,7 @@ export function serializeCookieHeader(
 
 export interface BridgeReceiverDeps {
   sharedMedia?: import('@core/media/page-transfers').PageTransfers
+  resolveToHls?: ResolveToHls
   mediaMetaStore: ConstructorParameters<
     typeof MediaTaskCoordinator
   >[0]['mediaMetaStore']
@@ -300,11 +302,13 @@ export class BridgeReceiver {
         }).coordinator
       this.coordinator = coordinator
       const resolvedFetchManifest = deps.fetchManifest ?? fetchManifest
-      this.hlsDash = new HlsDashPipeline({
-        fetchManifest: resolvedFetchManifest,
-        coordinator,
-        assertFfmpegAvailable,
-      })
+      this.hlsDash =
+        deps.sharedMedia?.hls ??
+        new HlsDashPipeline({
+          fetchManifest: resolvedFetchManifest,
+          coordinator,
+          assertFfmpegAvailable,
+        })
       this.mux = new MuxPipeline({ coordinator, assertFfmpegAvailable })
     }
   }
@@ -324,6 +328,24 @@ export class BridgeReceiver {
   async isMuxAvailable(): Promise<boolean> {
     if (!this.mux) return false
     return this.mux.isAvailable()
+  }
+
+  get hlsPipeline(): HlsDashPipeline | undefined {
+    return this.hlsDash
+  }
+
+  pauseMedia(
+    taskId: string,
+    pauseGid: (gid: string) => Promise<void>
+  ): Promise<boolean> {
+    return this.coordinator?.pause(taskId, pauseGid) ?? Promise.resolve(false)
+  }
+
+  resumeMedia(
+    taskId: string,
+    resumeGid: (gid: string) => Promise<void>
+  ): Promise<boolean> {
+    return this.coordinator?.resume(taskId, resumeGid) ?? Promise.resolve(false)
   }
 
   /**
@@ -406,6 +428,44 @@ export class BridgeReceiver {
     adapted: Awaited<ReturnType<SubmitDownloadAdapter['adapt']>>,
     params: DownloadSubmitParams
   ): Promise<{ taskId: string }> {
+    if (
+      adapted.kind === 'direct' &&
+      !parseQualityHint(params.meta.qualityLabel) &&
+      this.deps.resolveToHls
+    ) {
+      const cookies =
+        params.selection.kind === 'direct'
+          ? params.selection.primary.cookies
+          : []
+      const resolved = await this.deps.resolveToHls(
+        adapted.primaryUrl,
+        serializeCookieHeader(cookies) || undefined
+      )
+      if (resolved) {
+        if (!this.hlsDash)
+          throw new BridgeReceiverError(
+            'unsupported-kind',
+            'HLS pipeline is unavailable'
+          )
+        const titleBase = resolved.title
+          ? sanitizeFilename(resolved.title).trim()
+          : ''
+        const finalName = titleBase
+          ? await this.deps.pickName(
+              adapted.saveDir,
+              ensureMediaExtension(titleBase, resolved.container)
+            )
+          : adapted.finalName
+        return this.hlsDash.dispatchResolved({
+          taskId: adapted.taskId,
+          saveDir: adapted.saveDir,
+          finalName,
+          sourceMeta: adapted.sourceMeta,
+          resolved,
+        })
+      }
+    }
+
     // Submit-path pre-resolve: if the adapted result is a direct download and
     // a resolveMedia factory is wired (bootstrap only), call it. On a non-null
     // mux pair the direct submit is transparently re-routed to MuxPipeline.

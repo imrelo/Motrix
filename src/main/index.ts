@@ -77,6 +77,7 @@ import { PluginInstaller } from '@core/plugin/install/plugin-installer'
 import { PluginHttpClient } from '@core/plugin/network/plugin-http-client'
 import { PluginRegistry } from '@core/plugin/plugin-registry'
 import { RegistryClient } from '@core/plugin/registry/registry-client'
+import { makeResolveToHls } from '@core/plugin/resolve-to-hls'
 import type { PluginHookRuntime } from '@core/plugin/runtime/plugin-hook-runtime'
 import { createPluginRuntime } from '@core/plugin/runtime/runtime-factory'
 import { PluginRuntimeStartupCoordinator } from '@core/plugin/runtime/startup-coordinator'
@@ -2891,6 +2892,7 @@ async function initializeMainProcess(): Promise<void> {
       activeTaskInspectorActivityRuntime.runTaskMutation(ids, fn),
   })
   pageTransfers = transfers
+  const resolveToHls = makeResolveToHls(pluginRegistry, activePluginHost)
   const shellYtdlpResolver = createShellYtdlpResolver({
     installation: ytdlpInstallation,
     getMediaSettings: () => settingsManager.getMedia(),
@@ -2927,6 +2929,12 @@ async function initializeMainProcess(): Promise<void> {
       directResourceProxyPolicy: appliedDownloadProxyPolicy,
     }
     const createTaskDeps = {
+      resolveToHls,
+      dispatchHls: async (
+        adapted: import('@core/bridge-receiver/pipelines/hls-dash-pipeline').AdaptedResolvedHls
+      ) => {
+        return transfers.hls.dispatchResolved(adapted)
+      },
       adapter,
       directResourceValidator: new DirectResourceValidatorService(),
       directResourceProxyPolicy: appliedDownloadProxyPolicy,
@@ -3030,6 +3038,12 @@ async function initializeMainProcess(): Promise<void> {
         activeTaskInspectorActivityRuntime.runTaskMutation(taskIds, operation),
       getMediaSegmentGids: (id: string) =>
         transfers.coordinator.getActiveSegmentGids(id),
+      pauseMedia: (taskId: string, pauseGid: (gid: string) => Promise<void>) =>
+        transfers.coordinator.pause(taskId, pauseGid),
+      resumeMedia: (
+        taskId: string,
+        resumeGid: (gid: string) => Promise<void>
+      ) => transfers.coordinator.resume(taskId, resumeGid),
       publishTaskUpdate,
       publishTaskUpdateNow,
     }

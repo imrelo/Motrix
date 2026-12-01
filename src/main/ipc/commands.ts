@@ -1,6 +1,7 @@
 import { realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { BridgeReceiverError } from '@core/bridge-receiver/errors'
+import type { AdaptedResolvedHls } from '@core/bridge-receiver/pipelines/hls-dash-pipeline'
 import type { AdaptedMux } from '@core/bridge-receiver/submit-download-adapter'
 import type { DnsFallbackConsumer } from '@core/engine/aria2/dns-fallback'
 import { dnsModeToAsyncDns } from '@core/engine/aria2/dns-fallback'
@@ -42,6 +43,7 @@ import type { PluginRegistry } from '@core/plugin/plugin-registry'
 import type { RegistryClient } from '@core/plugin/registry/registry-client'
 import { downloadRegistryMoext } from '@core/plugin/registry/registry-fetcher'
 import { scanForUpdates } from '@core/plugin/registry/update-scan'
+import { makeResolveToHls } from '@core/plugin/resolve-to-hls'
 import type { PluginStateStore } from '@core/plugin/state/plugin-state-store'
 import type { BuiltinUpdater } from '@core/plugin/update/builtin-updater'
 import {
@@ -445,6 +447,30 @@ export function buildCommandHandlers(ctx: CommandContext): CommandHandlerMap {
         )
       )
     },
+    resolveToHls: makeResolveToHls(pluginRegistry, pluginHost),
+    dispatchHls: async (adapted: AdaptedResolvedHls) => {
+      const pipeline =
+        ctx.pageTransfers?.hls ?? bridgeManager.current?.hlsPipeline
+      if (!pipeline)
+        throw new AppError(
+          ErrorCode.EngineFeatureUnavailable,
+          i18n.t('settings.integration.media.pipelineUnavailable')
+        )
+      try {
+        return await pipeline.dispatchResolved(adapted)
+      } catch (error) {
+        if (
+          error instanceof BridgeReceiverError &&
+          error.code === 'unsupported-kind'
+        ) {
+          throw new AppError(
+            ErrorCode.EngineFeatureUnavailable,
+            i18n.t('settings.integration.media.ffmpegRequired')
+          )
+        }
+        throw error
+      }
+    },
     // Share the receiver's live FFmpeg check with desktop submissions.
     dispatchMux: async (adapted: AdaptedMux) => {
       const mux = ctx.pageTransfers?.mux ?? bridgeManager.current?.muxPipeline
@@ -495,6 +521,14 @@ export function buildCommandHandlers(ctx: CommandContext): CommandHandlerMap {
     eventBus,
     log,
     getMediaSegmentGids,
+    pauseMedia: (taskId: string, pauseGid: (gid: string) => Promise<void>) =>
+      ctx.pageTransfers?.coordinator.pause(taskId, pauseGid) ??
+      bridgeManager.current?.pauseMedia?.(taskId, pauseGid) ??
+      Promise.resolve(false),
+    resumeMedia: (taskId: string, resumeGid: (gid: string) => Promise<void>) =>
+      ctx.pageTransfers?.coordinator.resume(taskId, resumeGid) ??
+      bridgeManager.current?.resumeMedia?.(taskId, resumeGid) ??
+      Promise.resolve(false),
     persistTask,
     persistTaskWithOccurrence,
     occurrenceDispatcher,
