@@ -1,5 +1,5 @@
 name: Windows x64 - Build and Release
-run-name: Windows x64 - ${{ inputs.version }} - ${{ inputs.feature }}
+run-name: Windows x64 - ${{ inputs.version || 'Automatic HLS version' }} - ${{ inputs.feature }}
 
 on:
   workflow_dispatch:
@@ -10,9 +10,9 @@ on:
         default: custom/hls
         type: string
       version:
-        description: 'Source version + feature revision (hls.N enables automatic updates)'
-        required: true
-        default: 2.5.1-hls.3
+        description: 'Release version (leave blank for the next HLS revision from source)'
+        required: false
+        default: ''
         type: string
       feature:
         description: 'Feature name shown in the release title'
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-fork-release-${{ inputs.version }}
+  group: windows-fork-release
   cancel-in-progress: false
 
 env:
@@ -73,6 +73,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           PACKAGE_FILE: source/package.json
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/windows-fork-release.mjs metadata
       - name: Reject an existing tag or release
         shell: node {0}
@@ -95,6 +96,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 90
     env:
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
       SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
       PACKAGE_FILE: source/package.json
       RELEASE_DIR: source/release
@@ -225,6 +227,7 @@ jobs:
     permissions:
       contents: write
     env:
+      RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
       SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
       RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
       RELEASE_TITLE: ${{ needs.preflight.outputs.title }}
