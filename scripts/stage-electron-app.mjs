@@ -477,20 +477,40 @@ async function inventoryTree(directory) {
   return { files, bytes }
 }
 
+async function renameStage(source, destination) {
+  const delays = [50, 100, 200, 400, 800]
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(source, destination)
+      return
+    } catch (error) {
+      if (
+        process.platform !== 'win32' ||
+        !['EPERM', 'EBUSY'].includes(error?.code) ||
+        attempt >= delays.length
+      ) {
+        throw error
+      }
+      // Windows có thể khóa thư mục tạm sau khi ghi; chờ rồi thử lại rename.
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]))
+    }
+  }
+}
+
 async function replaceStageAtomically(stageRoot, temporaryRoot) {
   const backup = `${stageRoot}.previous-${process.pid}-${Date.now()}`
   let hadPrevious = false
   try {
-    await rename(stageRoot, backup)
+    await renameStage(stageRoot, backup)
     hadPrevious = true
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
 
   try {
-    await rename(temporaryRoot, stageRoot)
+    await renameStage(temporaryRoot, stageRoot)
   } catch (error) {
-    if (hadPrevious) await rename(backup, stageRoot)
+    if (hadPrevious) await renameStage(backup, stageRoot)
     throw error
   }
   if (hadPrevious) await rm(backup, { recursive: true })
@@ -521,7 +541,8 @@ export async function stageElectronApp(options = {}) {
   const requestedStageRoot = path.resolve(
     options.outputDir ?? path.join(repoRoot, 'dist/electron-app')
   )
-  const stageRelative = path.relative(repoRoot, requestedStageRoot)
+  const outputRoot = path.resolve(options.outputRoot ?? repoRoot)
+  const stageRelative = path.relative(outputRoot, requestedStageRoot)
   if (
     stageRelative.length === 0 ||
     stageRelative === '..' ||
@@ -529,10 +550,30 @@ export async function stageElectronApp(options = {}) {
     path.isAbsolute(stageRelative)
   ) {
     throw new Error(
-      `stage output must stay within repository root: ${requestedStageRoot}`
+      `stage output must stay within ${options.outputRoot ? 'output' : 'repository'} root: ${requestedStageRoot}`
     )
   }
-  const stageRoot = path.join(canonicalRepoRoot, stageRelative)
+  const canonicalOutputRoot = await realpath(outputRoot)
+  const canonicalParent = await realpath(path.dirname(requestedStageRoot))
+  if (
+    canonicalParent !== canonicalOutputRoot &&
+    !isInside(canonicalOutputRoot, canonicalParent)
+  ) {
+    throw new Error(
+      `stage output parent escapes output root: ${requestedStageRoot}`
+    )
+  }
+  const stageRoot = path.join(
+    canonicalParent,
+    path.basename(requestedStageRoot)
+  )
+  const existingStage = await lstat(stageRoot).catch((error) => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  if (existingStage?.isSymbolicLink()) {
+    throw new Error(`stage output must not be a symlink: ${stageRoot}`)
+  }
   await assertBuildOutputs(repoRoot)
   const buildOutputs = await fingerprintBuildOutputs(repoRoot)
 
@@ -732,7 +773,11 @@ function parseArguments(argv) {
       values.set(option, true)
       continue
     }
-    if (!['--platform', '--arch'].includes(option)) {
+    if (
+      !['--platform', '--arch', '--output-root', '--output-dir'].includes(
+        option
+      )
+    ) {
       throw new Error(`unknown staging argument: ${option}`)
     }
     const value = argv[index + 1]
@@ -752,6 +797,8 @@ export async function main(argv = process.argv.slice(2)) {
   const result = await stageElectronApp({
     platform: args.get('--platform'),
     arch: args.get('--arch'),
+    outputRoot: args.get('--output-root'),
+    outputDir: args.get('--output-dir'),
     strict: args.has('--strict') || Boolean(process.env.CI),
   })
   console.log(

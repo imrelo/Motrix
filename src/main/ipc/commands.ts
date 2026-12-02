@@ -15,6 +15,7 @@ import type { GeoIPManager } from '@core/geoip/geo-ip-manager'
 import { createUpdateGeoIPDatabaseHandler } from '@core/geoip/update-geo-ip-database'
 import { getLogger } from '@core/logger'
 import { withMediaToolFetch } from '@core/media/media-tool-fetch'
+import { makeResolveMedia } from '@core/media/page-resolver'
 import type { ManagedYtdlp } from '@core/media/ytdlp/managed-ytdlp'
 import type { MediaResolver } from '@core/media/ytdlp/media-resolver'
 import { publishEngineRestartRequired } from '@core/notifications/engine-restart-required'
@@ -43,7 +44,6 @@ import type { PluginRegistry } from '@core/plugin/plugin-registry'
 import type { RegistryClient } from '@core/plugin/registry/registry-client'
 import { downloadRegistryMoext } from '@core/plugin/registry/registry-fetcher'
 import { scanForUpdates } from '@core/plugin/registry/update-scan'
-import { makeResolveToHls } from '@core/plugin/resolve-to-hls'
 import type { PluginStateStore } from '@core/plugin/state/plugin-state-store'
 import type { BuiltinUpdater } from '@core/plugin/update/builtin-updater'
 import {
@@ -110,6 +110,7 @@ import type { NatManager } from '@motrix/nat'
 import nativeMessagingExtensions from '@shared/config/native-messaging-extensions.json'
 import { AppError, ErrorCode } from '@shared/errors'
 import { EXTERNAL_URLS } from '@shared/external-urls'
+import { classifyMediaUrl } from '@shared/lib/media-url'
 import { Commands } from '@shared/protocol/commands'
 import {
   makeProtocolFailure,
@@ -390,6 +391,13 @@ export function buildCommandHandlers(ctx: CommandContext): CommandHandlerMap {
     publishTaskUpdateNow,
   } = ctx
 
+  const desktopMediaResolver = makeResolveMedia(
+    pluginRegistry,
+    pluginHost,
+    ytdlpResolveMedia,
+    'desktop',
+    () => settingsManager.getEngine().userAgent
+  )
   const createDeps: CreateTaskDeps = {
     adapter,
     directResourceValidator: new DirectResourceValidatorService(),
@@ -424,30 +432,26 @@ export function buildCommandHandlers(ctx: CommandContext): CommandHandlerMap {
       await waitForTasksReady?.()
     },
     assertEngineReady: () => supervisor.assertReady(),
-    // Lazy closures over bridgeManager.current so command-registration order
-    // vs bridge bootstrap order never matters. When the bridge is disabled or
-    // not yet started, resolveMedia falls back to the yt-dlp resolver alone —
-    // enough for single-stream media sites, which need no media pipeline.
-    // The bridge's own resolver already composes yt-dlp last, so the fallback
-    // only ever runs when the bridge itself is unavailable.
-    // By design the desktop path passes NO cookie header (2nd arg omitted):
-    // the app has no browser session, so desktop paste gets the site's
-    // public-quality streams.
+    // Khi bridge tắt, desktop vẫn thử plugin trước yt-dlp qua cùng resolver.
     resolveMedia: async (url, cookieHeader, options) => {
-      const resolve = bridgeManager.current?.resolveMedia ?? ytdlpResolveMedia
+      const resolve =
+        bridgeManager.current?.resolveMedia ?? desktopMediaResolver
       const result = await resolve(url, cookieHeader, options)
-      // The desktop handler calls this only for recognized or explicitly selected pages.
-      // If no resolver claims one, submitting it to aria2 would save the page HTML.
+      // Chỉ từ chối HTML khi URL được nhận diện hoặc người dùng chọn extraction.
       return (
         result ??
-        mediaExtractionFailure(
-          settingsManager.getMedia().ytdlpEnabled
-            ? 'no-direct-stream'
-            : 'disabled'
-        )
+        (classifyMediaUrl(url) === 'video-page' ||
+        options?.forcePageExtraction ||
+        options?.exactHeight ||
+        options?.sourceId
+          ? mediaExtractionFailure(
+              settingsManager.getMedia().ytdlpEnabled
+                ? 'no-direct-stream'
+                : 'disabled'
+            )
+          : null)
       )
     },
-    resolveToHls: makeResolveToHls(pluginRegistry, pluginHost),
     dispatchHls: async (adapted: AdaptedResolvedHls) => {
       const pipeline =
         ctx.pageTransfers?.hls ?? bridgeManager.current?.hlsPipeline

@@ -1401,7 +1401,7 @@ describe('server Commands.CreateTask magnet metadata selection', () => {
       title: 'Episode',
       requestPolicy: { hostPermissions: ['https://media.example/*'] },
     }
-    const resolveToHls = vi.fn(async () => resolved)
+    const resolveMedia = vi.fn(async () => resolved)
     const dispatchHls = vi.fn(async (adapted: { taskId: string }) => ({
       taskId: adapted.taskId,
     }))
@@ -1409,7 +1409,7 @@ describe('server Commands.CreateTask magnet metadata selection', () => {
     const createDownload = vi.fn()
     const handlers = buildServerCommandHandlers({
       ...ctx,
-      resolveToHls,
+      resolveMedia,
       dispatchHls,
       pageResolver: { resolve: pageResolve },
       finalNamePicker: { pick: async (_dir: string, name: string) => name },
@@ -1422,7 +1422,11 @@ describe('server Commands.CreateTask magnet metadata selection', () => {
       saveDir: '/downloads',
       headers: [],
     })
-    expect(resolveToHls).toHaveBeenCalledWith('https://page.example/episode')
+    expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(
+      'https://page.example/episode',
+      undefined,
+      undefined
+    )
     expect(dispatchHls.mock.calls[0][0]).toMatchObject({
       taskId: (result as { taskId: string }).taskId,
       finalName: 'Episode.mp4',

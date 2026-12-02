@@ -84,6 +84,7 @@ import type { MagnetTracker } from '@core/torrent/magnet-tracker'
 import { swapMagnetMetadataForBt } from '@core/torrent/swap-magnet-metadata-for-bt'
 import type { TrackerManager } from '@core/tracker'
 import { AppError, ErrorCode } from '@shared/errors'
+import { classifyMediaUrl } from '@shared/lib/media-url'
 import { Commands } from '@shared/protocol/commands'
 import { Events } from '@shared/protocol/events'
 import type { CommandHandlerMap } from '@shared/protocol/handler-types'
@@ -171,7 +172,7 @@ export interface ServerCommandContext {
   getMediaSegmentGids?: (taskId: string) => string[]
   pauseMedia?: TaskActionDeps['pauseMedia']
   resumeMedia?: TaskActionDeps['resumeMedia']
-  resolveToHls?: CreateTaskDeps['resolveToHls']
+  resolveMedia?: CreateTaskDeps['resolveMedia']
   dispatchHls?: CreateTaskDeps['dispatchHls']
   cancelMedia?: (taskId: string) => Promise<void>
   aria2BinaryPath: string
@@ -302,17 +303,25 @@ export function buildServerCommandHandlers(
 
   const createDeps: CreateTaskDeps = {
     allowManualPageExtraction: true,
-    ...(ctx.pageResolver
+    ...(ctx.resolveMedia || ctx.pageResolver
       ? {
           resolveMedia: async (url, cookie, opts) => {
-            const resolved = await ctx.pageResolver!.resolve(url, cookie, opts)
+            const resolved = await (
+              ctx.resolveMedia ?? ctx.pageResolver!.resolve
+            )(url, cookie, opts)
             return (
-              resolved ?? {
-                kind: 'unavailable',
-                message: settingsManager.getMedia().ytdlpEnabled
-                  ? 'errors.task.create.mediaExtractionFailed'
-                  : 'errors.task.create.mediaExtractionDisabled',
-              }
+              resolved ??
+              (classifyMediaUrl(url) === 'video-page' ||
+              opts?.forcePageExtraction ||
+              opts?.exactHeight ||
+              opts?.sourceId
+                ? {
+                    kind: 'unavailable',
+                    message: settingsManager.getMedia().ytdlpEnabled
+                      ? 'errors.task.create.mediaExtractionFailed'
+                      : 'errors.task.create.mediaExtractionDisabled',
+                  }
+                : null)
             )
           },
         }
@@ -320,7 +329,6 @@ export function buildServerCommandHandlers(
     ...(ctx.pageTransfers
       ? { dispatchMux: (task) => ctx.pageTransfers!.mux.dispatch(task) }
       : {}),
-    resolveToHls: ctx.resolveToHls,
     dispatchHls: ctx.dispatchHls,
     adapter,
     directResourceValidator: new DirectResourceValidatorService(),
