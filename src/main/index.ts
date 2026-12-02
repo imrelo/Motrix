@@ -149,6 +149,7 @@ import {
 } from '@core/tracker'
 import { TaskTrackerRepository } from '@core/tracker/task-tracker-repository'
 import type { NatManager } from '@motrix/nat'
+import { isForkHlsVersion } from '@shared/app-update-channel'
 import { APP_ID } from '@shared/constants'
 import { DEFAULT_LOCALE, type SupportedLocale } from '@shared/constants/locales'
 import { LEGACY_MIGRATION_INVITATION_ROUTE } from '@shared/lib/legacy-import-navigation'
@@ -2680,10 +2681,20 @@ async function initializeMainProcess(): Promise<void> {
       if (developmentUpdateSimulator) return developmentUpdateSimulator
       const updater = (await import('electron-updater')).default.autoUpdater
       if (portableProfile)
-        updater.setFeedURL({
-          provider: 'generic',
-          url: 'https://dl.motrix.app/releases/',
-        })
+        updater.setFeedURL(
+          isForkHlsVersion(app.getVersion())
+            ? {
+                provider: 'github',
+                owner: 'imrelo',
+                repo: 'Motrix',
+                channel: 'hls',
+                releaseType: 'prerelease',
+              }
+            : {
+                provider: 'generic',
+                url: 'https://dl.motrix.app/releases/',
+              }
+        )
       return updater
     },
     getManagedMessage: () => i18n.t('settings.about.update.managedDescription'),
