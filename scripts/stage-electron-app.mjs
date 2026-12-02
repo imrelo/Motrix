@@ -541,7 +541,8 @@ export async function stageElectronApp(options = {}) {
   const requestedStageRoot = path.resolve(
     options.outputDir ?? path.join(repoRoot, 'dist/electron-app')
   )
-  const stageRelative = path.relative(repoRoot, requestedStageRoot)
+  const outputRoot = path.resolve(options.outputRoot ?? repoRoot)
+  const stageRelative = path.relative(outputRoot, requestedStageRoot)
   if (
     stageRelative.length === 0 ||
     stageRelative === '..' ||
@@ -549,10 +550,30 @@ export async function stageElectronApp(options = {}) {
     path.isAbsolute(stageRelative)
   ) {
     throw new Error(
-      `stage output must stay within repository root: ${requestedStageRoot}`
+      `stage output must stay within ${options.outputRoot ? 'output' : 'repository'} root: ${requestedStageRoot}`
     )
   }
-  const stageRoot = path.join(canonicalRepoRoot, stageRelative)
+  const canonicalOutputRoot = await realpath(outputRoot)
+  const canonicalParent = await realpath(path.dirname(requestedStageRoot))
+  if (
+    canonicalParent !== canonicalOutputRoot &&
+    !isInside(canonicalOutputRoot, canonicalParent)
+  ) {
+    throw new Error(
+      `stage output parent escapes output root: ${requestedStageRoot}`
+    )
+  }
+  const stageRoot = path.join(
+    canonicalParent,
+    path.basename(requestedStageRoot)
+  )
+  const existingStage = await lstat(stageRoot).catch((error) => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+  if (existingStage?.isSymbolicLink()) {
+    throw new Error(`stage output must not be a symlink: ${stageRoot}`)
+  }
   await assertBuildOutputs(repoRoot)
   const buildOutputs = await fingerprintBuildOutputs(repoRoot)
 
@@ -752,7 +773,11 @@ function parseArguments(argv) {
       values.set(option, true)
       continue
     }
-    if (!['--platform', '--arch'].includes(option)) {
+    if (
+      !['--platform', '--arch', '--output-root', '--output-dir'].includes(
+        option
+      )
+    ) {
       throw new Error(`unknown staging argument: ${option}`)
     }
     const value = argv[index + 1]
@@ -772,6 +797,8 @@ export async function main(argv = process.argv.slice(2)) {
   const result = await stageElectronApp({
     platform: args.get('--platform'),
     arch: args.get('--arch'),
+    outputRoot: args.get('--output-root'),
+    outputDir: args.get('--output-dir'),
     strict: args.has('--strict') || Boolean(process.env.CI),
   })
   console.log(

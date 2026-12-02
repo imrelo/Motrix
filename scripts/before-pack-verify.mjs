@@ -71,11 +71,12 @@ async function readJson(filePath, label) {
   }
 }
 
-async function verifyStage(projectDir, platform, arch) {
-  const manifestPath = path.join(
+async function verifyStage(projectDir, platform, arch, config = {}) {
+  const appDir = path.resolve(
     projectDir,
-    'dist/electron-app/.motrix-package-stage.json'
+    config.directories?.app ?? 'dist/electron-app'
   )
+  const manifestPath = path.join(appDir, '.motrix-package-stage.json')
   const stage = await readJson(manifestPath, 'Electron package stage manifest')
   const rootManifest = await readJson(
     path.join(projectDir, 'package.json'),
@@ -92,9 +93,10 @@ async function verifyStage(projectDir, platform, arch) {
       `[before-pack-verify] stage target does not match ${expectedKey}; run "pnpm run stage:electron -- --platform ${platform} --arch ${arch}"`
     )
   }
-  if (stage.rootVersion !== rootManifest.version) {
+  const buildVersion = config.extraMetadata?.version ?? rootManifest.version
+  if (stage.rootVersion !== buildVersion) {
     throw new Error(
-      `[before-pack-verify] stage version ${stage.rootVersion} does not match root version ${rootManifest.version}`
+      `[before-pack-verify] stage version ${stage.rootVersion} does not match root version ${buildVersion}`
     )
   }
   if (!Array.isArray(stage.buildOutputs) || stage.buildOutputs.length !== 4) {
@@ -141,7 +143,7 @@ export default async function beforePack(context) {
       '[before-pack-verify] universal Electron packages are unsupported'
     )
   }
-  await verifyStage(projectDir, platform, archName)
+  await verifyStage(projectDir, platform, archName, context.packager.config)
   if (platform === 'win32') {
     configureWindowsArtifactNames(context.targets, archName)
   }

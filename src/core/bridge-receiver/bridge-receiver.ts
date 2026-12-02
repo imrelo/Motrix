@@ -14,7 +14,7 @@ import type {
   MediaResolver,
 } from '@core/media/ytdlp/media-resolver'
 import { parseQualityHint } from '@core/media/ytdlp/quality-hint'
-import type { ResolveToHls } from '@core/plugin/resolve-to-hls'
+import type { ResolvedHls } from '@core/plugin/resolve-to-hls'
 import type { MediaTaskCoordinator } from '@core/task/media-task-coordinator'
 import { admitHttpSource } from '@core/task/source-admission'
 import type { TaskManager } from '@core/task/task-manager'
@@ -109,7 +109,6 @@ export function serializeCookieHeader(
 
 export interface BridgeReceiverDeps {
   sharedMedia?: import('@core/media/page-transfers').PageTransfers
-  resolveToHls?: ResolveToHls
   mediaMetaStore: ConstructorParameters<
     typeof MediaTaskCoordinator
   >[0]['mediaMetaStore']
@@ -428,46 +427,26 @@ export class BridgeReceiver {
     adapted: Awaited<ReturnType<SubmitDownloadAdapter['adapt']>>,
     params: DownloadSubmitParams
   ): Promise<{ taskId: string }> {
-    if (
-      (adapted.kind === 'hls' ||
-        (adapted.kind === 'direct' &&
-          !parseQualityHint(params.meta.qualityLabel))) &&
-      this.deps.resolveToHls
-    ) {
+    if (adapted.kind === 'hls' && this.deps.resolveMedia) {
       const cookies =
-        params.selection.kind === 'direct' || params.selection.kind === 'hls'
-          ? params.selection.primary.cookies
-          : []
-      const cookieHeader = serializeCookieHeader(cookies) || undefined
-      const resolved =
-        adapted.kind === 'hls'
-          ? await this.deps.resolveToHls(adapted.manifestUrl, cookieHeader, {
-              sourceKind: 'hls',
-            })
-          : await this.deps.resolveToHls(adapted.primaryUrl, cookieHeader)
-      if (resolved) {
-        if (!this.hlsDash)
-          throw new BridgeReceiverError(
-            'unsupported-kind',
-            'HLS pipeline is unavailable'
-          )
-        const titleBase = resolved.title
-          ? sanitizeFilename(resolved.title).trim()
-          : ''
-        const finalName = titleBase
-          ? await this.deps.pickName(
-              adapted.saveDir,
-              ensureMediaExtension(titleBase, resolved.container)
-            )
-          : adapted.finalName
-        return this.hlsDash.dispatchResolved({
-          taskId: adapted.taskId,
-          saveDir: adapted.saveDir,
-          finalName,
-          sourceMeta: adapted.sourceMeta,
-          resolved,
-        })
-      }
+        serializeCookieHeader(
+          params.selection.kind === 'hls'
+            ? params.selection.primary.cookies
+            : []
+        ) || undefined
+      const resolved = await this.deps.resolveMedia(
+        adapted.manifestUrl,
+        cookies,
+        { sourceKind: 'hls' }
+      )
+      if (resolved?.kind === 'unavailable')
+        throw makeMdxpError(
+          ErrorCodes.CapabilityNotSupported,
+          resolved.message,
+          { retryable: true }
+        )
+      if (resolved?.kind === 'hls')
+        return this.dispatchResolvedHls(adapted, resolved)
     }
 
     // Submit-path pre-resolve: if the adapted result is a direct download and
@@ -519,6 +498,8 @@ export class BridgeReceiver {
             ? { pageIntent: true }
             : undefined
       )
+      if (resolved?.kind === 'hls')
+        return this.dispatchResolvedHls(adapted, resolved)
       if (resolved?.kind === 'unavailable') {
         // Extensions recognize this rejection as occurring before task creation.
         throw makeMdxpError(
@@ -612,6 +593,36 @@ export class BridgeReceiver {
       return this.mux.dispatch(adapted)
     }
     return this.direct.dispatch(adapted)
+  }
+
+  private async dispatchResolvedHls(
+    adapted: Extract<
+      Awaited<ReturnType<SubmitDownloadAdapter['adapt']>>,
+      { kind: 'direct' | 'hls' }
+    >,
+    resolved: ResolvedHls
+  ): Promise<{ taskId: string }> {
+    if (!this.hlsDash)
+      throw new BridgeReceiverError(
+        'unsupported-kind',
+        'HLS pipeline is unavailable'
+      )
+    const titleBase = resolved.title
+      ? sanitizeFilename(resolved.title).trim()
+      : ''
+    const finalName = titleBase
+      ? await this.deps.pickName(
+          adapted.saveDir,
+          ensureMediaExtension(titleBase, resolved.container)
+        )
+      : adapted.finalName
+    return this.hlsDash.dispatchResolved({
+      taskId: adapted.taskId,
+      saveDir: adapted.saveDir,
+      finalName,
+      sourceMeta: adapted.sourceMeta,
+      resolved,
+    })
   }
 
   /**

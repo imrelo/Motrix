@@ -356,6 +356,89 @@ describe('stageElectronApp', () => {
     expect(clean.manifest).toEqual(stageManifest)
   })
 
+  it('requires an explicit output root before staging outside the repository', async () => {
+    const root = await createFixture()
+    const outputRoot = await mkdtemp(
+      path.join(os.tmpdir(), 'motrix-stage-output-')
+    )
+    temporaryRoots.push(outputRoot)
+    const outputDir = path.join(outputRoot, 'stage')
+    const options = {
+      repoRoot: root,
+      platform: 'win32',
+      arch: 'x64',
+      strict: true,
+      contract: fixtureContract(),
+      outputDir,
+    }
+    await expect(stageElectronApp(options)).rejects.toThrow(
+      'stage output must stay within repository root'
+    )
+    const result = await stageElectronApp({ ...options, outputRoot })
+    expect(result.stageRoot).toBe(outputDir)
+    expect(
+      await readFile(path.join(outputDir, 'dist/main/index.cjs'), 'utf8')
+    ).toBe(await readFile(path.join(root, 'dist/main/index.cjs'), 'utf8'))
+    await expect(stat(path.join(root, 'dist/electron-app'))).rejects.toThrow()
+  })
+
+  it('rejects output root replacement and lexical escapes', async () => {
+    const root = await createFixture()
+    const outputRoot = await mkdtemp(
+      path.join(os.tmpdir(), 'motrix-stage-output-')
+    )
+    temporaryRoots.push(outputRoot)
+    for (const outputDir of [
+      outputRoot,
+      path.join(outputRoot, '../outside/stage'),
+    ]) {
+      await expect(
+        stageElectronApp({
+          repoRoot: root,
+          platform: 'win32',
+          arch: 'x64',
+          strict: true,
+          contract: fixtureContract(),
+          outputRoot,
+          outputDir,
+        })
+      ).rejects.toThrow('stage output must stay within output root')
+    }
+    expect(await readdir(outputRoot)).toEqual([])
+  })
+
+  it('rejects output parent junctions and symlink stage targets', async () => {
+    const root = await createFixture()
+    const outputRoot = await mkdtemp(
+      path.join(os.tmpdir(), 'motrix-stage-output-')
+    )
+    const outside = await mkdtemp(
+      path.join(os.tmpdir(), 'motrix-stage-outside-')
+    )
+    temporaryRoots.push(outputRoot, outside)
+    const link = path.join(outputRoot, 'linked')
+    await symlink(
+      outside,
+      link,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    )
+    const options = {
+      repoRoot: root,
+      platform: 'win32',
+      arch: 'x64',
+      strict: true,
+      contract: fixtureContract(),
+      outputRoot,
+    }
+    await expect(
+      stageElectronApp({ ...options, outputDir: path.join(link, 'stage') })
+    ).rejects.toThrow('stage output parent escapes output root')
+    await expect(
+      stageElectronApp({ ...options, outputDir: link })
+    ).rejects.toThrow('stage output must not be a symlink')
+    expect(await readdir(outside)).toEqual([])
+  })
+
   it('keeps the previous stage byte-identical after validation fails', async () => {
     const root = await createFixture()
     await stageElectronApp({

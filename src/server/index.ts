@@ -74,7 +74,7 @@ import { PluginInstaller } from '@core/plugin/install/plugin-installer'
 import { PluginHttpClient } from '@core/plugin/network/plugin-http-client'
 import { PluginRegistry } from '@core/plugin/plugin-registry'
 import { RegistryClient } from '@core/plugin/registry/registry-client'
-import { makeResolveToHls } from '@core/plugin/resolve-to-hls'
+import { makePluginMediaPreview } from '@core/plugin/resolve-to-hls'
 import type { PluginHookRuntime } from '@core/plugin/runtime/plugin-hook-runtime'
 import { createPluginRuntime } from '@core/plugin/runtime/runtime-factory'
 import { PluginRuntimeStartupCoordinator } from '@core/plugin/runtime/startup-coordinator'
@@ -1433,11 +1433,6 @@ async function main() {
     },
     () => bridgeRegistryReady
   )
-  const resolveToHls = makeResolveToHls(
-    pluginRegistry,
-    pluginHost,
-    () => settingsManager.getEngine().userAgent
-  )
 
   // ─── HTTP App ─────────────────────────────────────────────────
   const serverDirectoryService = new ServerDirectoryService(
@@ -1485,6 +1480,13 @@ async function main() {
         ? 'errors.task.create.mediaExtractionDisabled'
         : `errors.task.create.mediaExtractionFailed/${reason}`,
   })
+  const resolveMedia = makeResolveMedia(
+    pluginRegistry,
+    pluginHost,
+    pageResolver.resolve,
+    'desktop',
+    () => settingsManager.getEngine().userAgent
+  )
   const nasAccounts =
     dsmAccounts ??
     (fnos?.accountSocketPath
@@ -1503,6 +1505,11 @@ async function main() {
     events: eventBus,
     userDataDir: platform.userDataDir,
     tool: pageResolver,
+    pluginPreview: makePluginMediaPreview(
+      pluginRegistry,
+      pluginHost,
+      () => settingsManager.getEngine().userAgent
+    ),
     owner: () => {
       const u = currentNasUser()
       return u
@@ -1605,7 +1612,7 @@ async function main() {
     getMediaSegmentGids: (taskId) =>
       pageTransfers.coordinator.getActiveSegmentGids(taskId),
     cancelMedia: (taskId) => pageTransfers.coordinator.cancel(taskId),
-    resolveToHls,
+    resolveMedia,
     dispatchHls: (adapted) => pageTransfers.hls.dispatchResolved(adapted),
     pauseMedia: (taskId, pauseGid) =>
       pageTransfers.coordinator.pause(taskId, pauseGid),
@@ -2390,7 +2397,7 @@ async function main() {
         ) => taskInspectorActivityRuntime.runTaskMutation(taskIds, operation),
       }
       const createTaskDeps = {
-        resolveToHls,
+        resolveMedia,
         dispatchHls: async (
           adapted: import('@core/bridge-receiver/pipelines/hls-dash-pipeline').AdaptedResolvedHls
         ) => {
@@ -2550,9 +2557,9 @@ async function main() {
               pluginRegistry,
               pluginHost,
               pageResolver.resolve,
-              'extension'
+              'extension',
+              () => settingsManager.getEngine().userAgent
             ),
-            resolveToHls,
             mediaMetaStore,
             getDefaultSaveDir: () => settingsManager.getApp().defaultSaveDir,
             resolveSaveDir: downloadDirectories.resolveSelection,
