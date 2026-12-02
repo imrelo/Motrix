@@ -10,14 +10,14 @@ on:
         default: custom/hls
         type: string
       version:
-        description: 'Source version + feature revision (example: 2.5.1-hls.1)'
+        description: 'Source version + feature revision (hls.N enables automatic updates)'
         required: true
-        default: 2.5.1-hls.1
+        default: 2.5.1-hls.3
         type: string
       feature:
         description: 'Feature name shown in the release title'
         required: true
-        default: HLS Fix
+        default: HLS Fix - Automatic Updates
         type: string
 
 permissions:
@@ -149,15 +149,11 @@ jobs:
       - name: Apply fork version in temporary build checkout
         working-directory: .
         run: node scripts/windows-fork-release.mjs prepare
-      - name: Disable upstream update feeds for this fork build
-        shell: node {0}
-        run: |
-          const fs = require('node:fs')
-          const config = JSON.parse(fs.readFileSync('electron-builder.json', 'utf8'))
-          config.publish = null
-          config.detectUpdateChannel = false
-          config.generateUpdatesFilesForAllChannels = false
-          fs.writeFileSync('electron-builder.json', `${JSON.stringify(config, null, 2)}\n`)
+      - name: Configure the fork update feed
+        working-directory: .
+        env:
+          CONFIG_FILE: source/electron-builder.json
+        run: node scripts/windows-fork-release.mjs configure
       - name: Build builtin plugins
         run: pnpm run build:builtin
       - name: Build native host
@@ -186,15 +182,20 @@ jobs:
         run: Expand-Archive -LiteralPath "release/Motrix-$env:RELEASE_VERSION-win.zip" -DestinationPath release/zip-verify
       - name: Verify extracted ZIP package
         run: node scripts/verify-electron-package.mjs --app-dir release/zip-verify --platform win32 --arch x64 --report release/size-reports/win32-x64-zip.json
-      - name: Require unsigned fork packages without update feeds
+      - name: Require explicit unsigned fork packages
         run: |
           foreach ($file in @('release/win-unpacked/Motrix.exe', "release/Motrix-Setup-$env:RELEASE_VERSION.exe")) {
             $signature = Get-AuthenticodeSignature -LiteralPath $file
             if ($signature.Status -ne 'NotSigned') { throw "Expected explicit unsigned output: $file" }
           }
-          foreach ($root in @('release/win-unpacked', 'release/zip-verify')) {
-            if (Test-Path -LiteralPath "$root/resources/app-update.yml") { throw 'Fork package contains an upstream update feed' }
-          }
+      - name: Verify installed package update authority
+        env:
+          APP_DIR: release/win-unpacked
+        run: node ../scripts/windows-fork-release.mjs verify-package
+      - name: Verify ZIP package update authority
+        env:
+          APP_DIR: release/zip-verify
+        run: node ../scripts/windows-fork-release.mjs verify-package
       - name: Assemble release bundle and SHA-256 checksums
         working-directory: .
         run: node scripts/windows-fork-release.mjs bundle
@@ -258,13 +259,15 @@ jobs:
             if (response.status !== 404) throw new Error(`Tag/release must be unused: HTTP ${response.status}`)
           }
           NODE
+          shopt -s nullglob
+          assets=(release-bundle/*.exe release-bundle/*.zip release-bundle/*.blockmap release-bundle/*.yml)
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$SOURCE_SHA" \
             --title "$RELEASE_TITLE" \
             --notes-file release-bundle/release-notes.md \
             --prerelease --latest=false --draft \
-            release-bundle/*.exe release-bundle/*.zip \
+            "${assets[@]}" \
             release-bundle/SHA256SUMS.txt release-bundle/release.json
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"

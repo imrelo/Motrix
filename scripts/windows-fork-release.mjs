@@ -9,6 +9,7 @@ import {
   readFile,
   writeFile,
 } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -66,6 +67,7 @@ export function resolveWindowsForkMetadata({
     feature,
     sourceSha,
     sourceRef,
+    updateChannel: match[4] === 'hls' ? 'hls' : null,
     tag: `v${version}`,
     title: `Motrix ${version} — ${feature}`,
   }
@@ -82,11 +84,72 @@ export async function prepareWindowsForkPackage(packageFile, inputs) {
   return metadata
 }
 
-function assetNames(version) {
-  return [
+export function windowsForkPublishConfiguration(metadata) {
+  return metadata.updateChannel === 'hls'
+    ? {
+        provider: 'github',
+        owner: 'imrelo',
+        repo: 'Motrix',
+        releaseType: 'prerelease',
+        channel: 'hls',
+      }
+    : null
+}
+
+export async function configureWindowsForkUpdates(configFile, metadata) {
+  const config = JSON.parse(await readFile(configFile, 'utf8'))
+  config.publish = windowsForkPublishConfiguration(metadata)
+  config.detectUpdateChannel = metadata.updateChannel === 'hls'
+  config.generateUpdatesFilesForAllChannels = false
+  await writeFile(configFile, `${JSON.stringify(config, null, 2)}\n`)
+}
+
+export async function verifyWindowsForkPackage({
+  appDir,
+  metadata,
+  projectDir,
+}) {
+  const file = path.join(appDir, 'resources', 'app-update.yml')
+  if (!metadata.updateChannel) {
+    try {
+      await lstat(file)
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
+    throw new Error('Manual-only fork package must not contain an update feed')
+  }
+  const info = await lstat(file)
+  if (!info.isFile() || info.isSymbolicLink() || !info.size) {
+    throw new Error('Fork update configuration must be a regular file')
+  }
+  // Chỉ build job đã cài dependencies mới đọc YAML của package.
+  const require = createRequire(path.resolve(projectDir, 'package.json'))
+  const config = require('js-yaml').load(await readFile(file, 'utf8'))
+  const expected = windowsForkPublishConfiguration(metadata)
+  if (
+    !config ||
+    Object.keys(config).some(
+      (key) => !(key in expected) && key !== 'updaterCacheDirName'
+    ) ||
+    Object.entries(expected).some(([key, value]) => config[key] !== value)
+  ) {
+    throw new Error('Packaged updater must use the imrelo/Motrix hls feed')
+  }
+}
+
+function assetNames(version, updateChannel) {
+  const assets = [
     [`Motrix-Setup-${version}.exe`, `Motrix-Setup-${version}-win-x64.exe`],
     [`Motrix-${version}-win.zip`, `Motrix-${version}-win-x64.zip`],
   ]
+  if (updateChannel === 'hls') {
+    assets.push([
+      `Motrix-Setup-${version}.exe.blockmap`,
+      `Motrix-Setup-${version}-win-x64.exe.blockmap`,
+    ])
+  }
+  return assets
 }
 
 async function assetRecord(directory, name) {
@@ -96,8 +159,17 @@ async function assetRecord(directory, name) {
     throw new Error(`Release asset must be a non-empty regular file: ${name}`)
   }
   const hash = createHash('sha256')
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
-  return { name, size: info.size, sha256: hash.digest('hex') }
+  const sha512 = createHash('sha512')
+  for await (const chunk of createReadStream(file)) {
+    hash.update(chunk)
+    sha512.update(chunk)
+  }
+  return {
+    name,
+    size: info.size,
+    sha256: hash.digest('hex'),
+    sha512: sha512.digest('base64'),
+  }
 }
 
 function bundleDocuments(metadata, assets) {
@@ -110,6 +182,7 @@ function bundleDocuments(metadata, assets) {
     platform: 'win32',
     arch: 'x64',
     signed: false,
+    updateChannel: metadata.updateChannel,
     assets,
   }
   return {
@@ -125,10 +198,36 @@ function bundleDocuments(metadata, assets) {
       '',
       'Windows x64 only. Download the Setup .exe installer or the .zip archive.',
       'This custom fork prerelease is unsigned. Windows may display an unknown publisher warning.',
-      'Install this release manually; no automatic update feed is published.',
-      'SHA256SUMS.txt contains the SHA-256 checksums of both downloads.',
+      metadata.updateChannel
+        ? 'Windows installer builds use the hls update channel from imrelo/Motrix. Older manual-only builds need one manual upgrade; ZIP/portable installations remain manual.'
+        : 'Install this release manually; no automatic update feed is published.',
+      'SHA256SUMS.txt contains the SHA-256 checksums of all release assets.',
       '',
     ].join('\n'),
+  }
+}
+
+function updateDocument(metadata, assets) {
+  if (!metadata.updateChannel) return {}
+  const installer = assets.find((asset) => asset.name.endsWith('.exe'))
+  // JSON cũng là YAML hợp lệ; định dạng canonical không cần parser trong publish job.
+  return {
+    'hls.yml': `${JSON.stringify(
+      {
+        version: metadata.version,
+        files: [
+          {
+            url: installer.name,
+            sha512: installer.sha512,
+            size: installer.size,
+          },
+        ],
+        path: installer.name,
+        sha512: installer.sha512,
+      },
+      null,
+      2
+    )}\n`,
   }
 }
 
@@ -151,7 +250,10 @@ export async function bundleWindowsForkRelease({
     throw new Error('Release bundle directory must be empty')
   }
   const assets = []
-  for (const [source, destination] of assetNames(metadata.version)) {
+  for (const [source, destination] of assetNames(
+    metadata.version,
+    metadata.updateChannel
+  )) {
     await assetRecord(releaseDir, source)
     await copyFile(
       path.join(releaseDir, source),
@@ -159,9 +261,10 @@ export async function bundleWindowsForkRelease({
     )
     assets.push(await assetRecord(bundleDir, destination))
   }
-  for (const [name, text] of Object.entries(
-    bundleDocuments(metadata, assets)
-  )) {
+  for (const [name, text] of Object.entries({
+    ...bundleDocuments(metadata, assets),
+    ...updateDocument(metadata, assets),
+  })) {
     await writeFile(path.join(bundleDir, name), text)
   }
   return verifyWindowsForkBundle({ metadata, bundleDir })
@@ -170,9 +273,14 @@ export async function bundleWindowsForkRelease({
 export async function verifyWindowsForkBundle({ metadata, bundleDir }) {
   await requireDirectory(bundleDir)
   const assets = await Promise.all(
-    assetNames(metadata.version).map(([, name]) => assetRecord(bundleDir, name))
+    assetNames(metadata.version, metadata.updateChannel).map(([, name]) =>
+      assetRecord(bundleDir, name)
+    )
   )
-  const documents = bundleDocuments(metadata, assets)
+  const documents = {
+    ...bundleDocuments(metadata, assets),
+    ...updateDocument(metadata, assets),
+  }
   const expected = [
     ...assets.map((asset) => asset.name),
     ...Object.keys(documents),
@@ -180,7 +288,7 @@ export async function verifyWindowsForkBundle({ metadata, bundleDir }) {
   const actual = (await readdir(bundleDir)).sort()
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     throw new Error(
-      'Release bundle must contain exactly two Windows assets and three verification documents'
+      'Release bundle must contain exactly the expected Windows assets and verification documents'
     )
   }
   for (const [name, text] of Object.entries(documents)) {
@@ -234,6 +342,20 @@ async function main() {
     ...inputs,
     packageVersion: inputs.version?.split('-')[0],
   })
+  if (mode === 'configure') {
+    if (!process.env.CONFIG_FILE) throw new Error('CONFIG_FILE is required')
+    await configureWindowsForkUpdates(process.env.CONFIG_FILE, metadata)
+    return
+  }
+  if (mode === 'verify-package') {
+    if (!process.env.APP_DIR) throw new Error('APP_DIR is required')
+    await verifyWindowsForkPackage({
+      appDir: process.env.APP_DIR,
+      projectDir: process.cwd(),
+      metadata,
+    })
+    return
+  }
   if (!process.env.BUNDLE_DIR) throw new Error('BUNDLE_DIR is required')
   if (mode === 'bundle') {
     if (!process.env.RELEASE_DIR) throw new Error('RELEASE_DIR is required')

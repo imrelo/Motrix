@@ -169,6 +169,10 @@ export interface ServerCommandContext {
     restart(): Promise<void>
   }
   getMediaSegmentGids?: (taskId: string) => string[]
+  pauseMedia?: TaskActionDeps['pauseMedia']
+  resumeMedia?: TaskActionDeps['resumeMedia']
+  resolveToHls?: CreateTaskDeps['resolveToHls']
+  dispatchHls?: CreateTaskDeps['dispatchHls']
   cancelMedia?: (taskId: string) => Promise<void>
   aria2BinaryPath: string
   finalNamePicker: FinalNamePicker
@@ -316,6 +320,8 @@ export function buildServerCommandHandlers(
     ...(ctx.pageTransfers
       ? { dispatchMux: (task) => ctx.pageTransfers!.mux.dispatch(task) }
       : {}),
+    resolveToHls: ctx.resolveToHls,
+    dispatchHls: ctx.dispatchHls,
     adapter,
     directResourceValidator: new DirectResourceValidatorService(),
     directResourceProxyPolicy:
@@ -354,6 +360,8 @@ export function buildServerCommandHandlers(
   const pauseResumeDeps = {
     authorizeTaskWrite: ctx.authorizeTaskWrite,
     getMediaSegmentGids: ctx.getMediaSegmentGids,
+    pauseMedia: ctx.pauseMedia,
+    resumeMedia: ctx.resumeMedia,
     onPauseRequested: (taskId: string) =>
       trackerManager.noteTaskControl?.(taskId, true),
     onResumeRequested: (taskId: string) =>

@@ -1057,3 +1057,61 @@ implementation risk is platform support for held no-follow handles, directory
 durability, and atomic no-replace primitives; the specification requires an
 unsupported platform to fail closed. The design-review gate is therefore
 closed and implementation planning may begin.
+
+## 21. Resolved native HLS input
+
+An enabled `site-resolver` with required permission `http` may return an HLS
+result from its public `<pluginId>.resolve` command. Desktop and Server use
+the process-lifetime media coordinator, including when the browser bridge or
+Server remote Extension access is disabled. This contract
+is an addition to the host and is unavailable in releases through Motrix 2.5.1.
+
+```json
+{
+  "kind": "hls",
+  "playlist": "#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n",
+  "baseUrl": "https://media.example/episode/playlist.m3u8",
+  "headers": { "Referer": "https://page.example/episode" },
+  "keyHeaders": { "Authorization": "Bearer example-key-session" },
+  "container": "mp4",
+  "title": "Episode"
+}
+```
+
+`playlist` is decoded text in memory; the host never fetches `baseUrl`.
+Relative media, initialization and key references resolve against that URL.
+An optional `audio: { playlist, baseUrl }` supplies a separate audio rendition.
+Both inputs must be complete VOD media playlists with `#EXT-X-ENDLIST`;
+the plugin resolves master playlists before handoff. The native parser retains
+standard byte ranges and AES-128 key references. `container` defaults to
+`mp4`, with `mkv` and `ts` also accepted.
+
+Automatic plugin HLS handoff accepts one URL. Explicit yt-dlp quality, manual
+page extraction and per-task proxy choices retain their existing extraction
+path; a plugin HLS result cannot override those selections.
+
+The host derives request authority from the enabled plugin's `hostPermissions`
+and validates every base, init, segment and key URL before creating a task.
+Malformed or unauthorized HLS output rejects creation rather than falling
+back to downloading the source page. Headers are bounded and validated;
+protocol-controlled headers are removed, while explicit Cookie/Authorization
+can be supplied within the granted URL scope. `keyHeaders` defaults to
+`headers`. Browser cookies passed to the resolver are not automatically
+replayed to media hosts.
+
+Plugin segment and key redirects are rejected. Segment requests require an
+engine reporting `HttpRedirectPolicyV1` and use `max-http-redirect=0`; engines
+without this feature fail before a segment request. Optional `expiresAt` is a
+Unix millisecond timestamp, checked before new requests, retries and Resume.
+Already accepted requests may finish after expiry. There is no automatic
+credential refresh: expired input or exhausted retries becomes a native task
+error; resolve and submit again.
+
+One native HLS parent owns downloads, progress, queueing, bounded retry,
+Pause/Resume, decryption and FFmpeg finalization. Pause freezes scheduling,
+including pending engine admissions, before acknowledging. The decoded
+playlists and per-file progress are persisted as normal media metadata;
+headers, keys and request policy are not a durable replay recipe. Existing
+startup policy applies: unfinished media tasks become Error after restart
+and must be resolved/submitted again. This does not change `beforeCreate`
+or expose extension-only `download/submit` to plugins.

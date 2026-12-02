@@ -74,6 +74,7 @@ import { PluginInstaller } from '@core/plugin/install/plugin-installer'
 import { PluginHttpClient } from '@core/plugin/network/plugin-http-client'
 import { PluginRegistry } from '@core/plugin/plugin-registry'
 import { RegistryClient } from '@core/plugin/registry/registry-client'
+import { makeResolveToHls } from '@core/plugin/resolve-to-hls'
 import type { PluginHookRuntime } from '@core/plugin/runtime/plugin-hook-runtime'
 import { createPluginRuntime } from '@core/plugin/runtime/runtime-factory'
 import { PluginRuntimeStartupCoordinator } from '@core/plugin/runtime/startup-coordinator'
@@ -1432,6 +1433,7 @@ async function main() {
     },
     () => bridgeRegistryReady
   )
+  const resolveToHls = makeResolveToHls(pluginRegistry, pluginHost)
 
   // ─── HTTP App ─────────────────────────────────────────────────
   const serverDirectoryService = new ServerDirectoryService(
@@ -1599,6 +1601,12 @@ async function main() {
     getMediaSegmentGids: (taskId) =>
       pageTransfers.coordinator.getActiveSegmentGids(taskId),
     cancelMedia: (taskId) => pageTransfers.coordinator.cancel(taskId),
+    resolveToHls,
+    dispatchHls: (adapted) => pageTransfers.hls.dispatchResolved(adapted),
+    pauseMedia: (taskId, pauseGid) =>
+      pageTransfers.coordinator.pause(taskId, pauseGid),
+    resumeMedia: (taskId, resumeGid) =>
+      pageTransfers.coordinator.resume(taskId, resumeGid),
     aria2BinaryPath: platform.aria2BinaryPath,
     finalNamePicker,
     torrentMetaStore,
@@ -2346,11 +2354,11 @@ async function main() {
     // The manager keeps every bridge:* RPC registered while this factory owns
     // only the optional listener/runtime portion.
     bridgeRuntimeFactory = async (): Promise<ServerBridgeRuntime> => {
-      let receiver: BridgeReceiver | null = null
       const removeTaskDeps = {
         discardMediaSelection: (id: string) => selections.discardTask(id),
         authorizeTaskRemoval: nasTaskAccess?.authorizeRemoval,
-        cancelMedia: async (taskId: string) => receiver?.cancelMedia(taskId),
+        cancelMedia: (taskId: string) =>
+          pageTransfers.coordinator.cancel(taskId),
         taskManager,
         adapter,
         log,
@@ -2378,6 +2386,12 @@ async function main() {
         ) => taskInspectorActivityRuntime.runTaskMutation(taskIds, operation),
       }
       const createTaskDeps = {
+        resolveToHls,
+        dispatchHls: async (
+          adapted: import('@core/bridge-receiver/pipelines/hls-dash-pipeline').AdaptedResolvedHls
+        ) => {
+          return pageTransfers.hls.dispatchResolved(adapted)
+        },
         adapter,
         directResourceValidator: new DirectResourceValidatorService(),
         directResourceProxyPolicy: appliedDownloadProxyPolicy,
@@ -2420,7 +2434,15 @@ async function main() {
         authorizeTaskWrite: nasTaskAccess?.authorizeWrite,
         authorizeTaskRemoval: nasTaskAccess?.authorizeRemoval,
         getMediaSegmentGids: (taskId: string) =>
-          receiver?.getMediaSegmentGids(taskId) ?? [],
+          pageTransfers.coordinator.getActiveSegmentGids(taskId),
+        pauseMedia: (
+          taskId: string,
+          pauseGid: (gid: string) => Promise<void>
+        ) => pageTransfers.coordinator.pause(taskId, pauseGid),
+        resumeMedia: (
+          taskId: string,
+          resumeGid: (gid: string) => Promise<void>
+        ) => pageTransfers.coordinator.resume(taskId, resumeGid),
         onPauseRequested: (taskId: string) =>
           trackerManager.noteTaskControl(taskId, true),
         onResumeRequested: (taskId: string) =>
@@ -2519,13 +2541,14 @@ async function main() {
         remoteExtensionConfig,
         trustedExtensionRegistry,
         createExtensionReceiver: ({ bridgeBus }) =>
-          (receiver = new BridgeReceiver({
+          new BridgeReceiver({
             resolveMedia: makeResolveMedia(
               pluginRegistry,
               pluginHost,
               pageResolver.resolve,
               'extension'
             ),
+            resolveToHls,
             mediaMetaStore,
             getDefaultSaveDir: () => settingsManager.getApp().defaultSaveDir,
             resolveSaveDir: downloadDirectories.resolveSelection,
@@ -2580,7 +2603,7 @@ async function main() {
               taskInspectorActivityRuntime.runTaskMutation(taskIds, operation),
             waitForReady: () =>
               supervisor.waitUntilReady(ENGINE_READY_TIMEOUT_MS),
-          })),
+          }),
         // The web approval UI is a separate (Fastify) service; the operator points
         // device-code clients at it via MOTRIX_PUBLIC_URL. Unset → no URL printed.
         verificationUri: nas

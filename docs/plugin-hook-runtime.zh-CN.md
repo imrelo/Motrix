@@ -935,3 +935,49 @@ Critical 或 High finding；评审确认两种语言实质等价，验收期望�
 残余实施风险是平台是否真正支持 held no-follow handle、目录 durability 与原子
 no-replace primitive；规范已要求不支持的平台 fail closed。因此设计评审门禁
 关闭，可以开始实施计划。
+
+## 21. 已解析的原生 HLS 输入
+
+已启用的 `site-resolver` 在声明必需权限 `http` 后，可通过 public
+`<pluginId>.resolve` command 返回 HLS 结果。Desktop 和 Server 使用进程生命周期
+的 media coordinator，browser bridge 或 Server remote Extension 关闭时仍可用。
+此宿主新增契约尚不适用于已发布的
+Motrix 2.5.1 及更早版本。
+
+```json
+{
+  "kind": "hls",
+  "playlist": "#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n",
+  "baseUrl": "https://media.example/episode/playlist.m3u8",
+  "headers": { "Referer": "https://page.example/episode" },
+  "keyHeaders": { "Authorization": "Bearer example-key-session" },
+  "container": "mp4",
+  "title": "Episode"
+}
+```
+
+`playlist` 是内存中的解码文本，宿主不请求 `baseUrl`；相对媒体、初始化和密钥
+引用均以它为基准解析。可选 `audio: { playlist, baseUrl }` 提供独立音频。
+两个输入必须是带 `#EXT-X-ENDLIST` 的完整 VOD media playlist；插件在交接前
+解析 master。原生 parser 保留标准 byte range 和 AES-128 密钥引用。
+`container` 默认为 `mp4`，也支持 `mkv`、`ts`。
+
+自动插件 HLS 交接只接受一个 URL。显式 yt-dlp 质量、手动页面提取和 per-task
+proxy 选择保留原有提取路径，插件 HLS 结果不能覆盖这些选择。
+
+宿主从已启用插件的 `hostPermissions` 派生请求权限，并在创建任务前检查所有
+base、初始化分片、分片和密钥 URL。无效或越权 HLS 结果导致创建失败，不回退为
+下载来源页面。请求头大小受限且经过验证；移除协议控制的头，可在授权 URL 范围
+内显式提供 Cookie/Authorization。`keyHeaders` 默认使用 `headers`。传给解析器
+的浏览器 cookies 不会自动转发至媒体主机。
+
+拒绝插件分片及密钥请求重定向。分片要求引擎报告 `HttpRedirectPolicyV1`，并使用
+`max-http-redirect=0`；缺少能力的引擎在发起分片请求前失败。可选 `expiresAt`
+是 Unix 毫秒时间，在新请求、重试和 Resume 前检查；已接受请求可在过期后完成。
+不自动刷新凭证；过期或重试耗尽成为原生任务错误，需要重新解析和提交。
+
+一个原生 HLS parent task 管理下载、进度、队列、有限重试、Pause/Resume、解密
+和 FFmpeg 完成处理。Pause 在确认前冻结调度，包括 pending 引擎准入。解码清单
+及逐文件进度按普通媒体 metadata 保存；请求头、密钥和策略不是持久重放配方。
+沿用现有启动策略：重启后未完成媒体任务转为 Error，需要重新解析和提交。
+此契约不修改 `beforeCreate`，也不向插件开放 extension 专用 `download/submit`。
