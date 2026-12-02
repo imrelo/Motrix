@@ -1,0 +1,74 @@
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { describe, expect, it } from 'vitest'
+
+const require = createRequire(import.meta.url)
+const expression = (value: string) => `\${{ ${value} }}`
+const workflow = require('js-yaml').load(
+  readFileSync('.github/workflows/windows-fork-release.yml', 'utf8')
+)
+
+describe('Windows fork publication boundary', () => {
+  it('requires an explicit dispatch on the fork default branch', () => {
+    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch'])
+    expect(workflow.jobs.preflight.if).toBe(
+      "github.repository == 'imrelo/Motrix' && github.ref == 'refs/heads/main'"
+    )
+    expect(workflow.on.workflow_dispatch.inputs.source_ref.default).toBe(
+      'custom/hls'
+    )
+  })
+
+  it('gives write access only to the dependent publisher', () => {
+    expect(workflow.permissions).toEqual({ contents: 'read' })
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      const permissions = (job as { permissions?: unknown }).permissions
+      if (name === 'publish') {
+        expect(permissions).toEqual({ contents: 'write' })
+      } else {
+        expect(permissions).toBeUndefined()
+      }
+    }
+    expect(workflow.jobs.publish.needs).toEqual(['preflight', 'build'])
+    expect(workflow.concurrency['cancel-in-progress']).toBe(false)
+  })
+
+  it('builds the pinned source while the publisher executes trusted tooling', () => {
+    const sourceCheckout = workflow.jobs.build.steps.find(
+      (step: { with?: { path?: string } }) => step.with?.path === 'source'
+    )
+    expect(sourceCheckout.with.ref).toBe(
+      expression('needs.preflight.outputs.source_sha')
+    )
+    for (const step of workflow.jobs.publish.steps) {
+      if (step.uses?.startsWith('actions/checkout@')) {
+        expect(step.with.ref).toBe(expression('github.workflow_sha'))
+        expect(step.with['persist-credentials']).toBe(false)
+      }
+    }
+    expect(JSON.stringify(workflow.jobs.build)).not.toContain('GH_TOKEN')
+    expect(JSON.stringify(workflow)).not.toContain('secrets.')
+  })
+
+  it('verifies both package forms before uploading and rechecks before publishing', () => {
+    const buildCommands = workflow.jobs.build.steps
+      .map((step: { run?: string }) => step.run ?? '')
+      .join('\n')
+    expect(buildCommands).toContain('--app-dir release/win-unpacked')
+    expect(buildCommands).toContain('--app-dir release/zip-verify')
+    expect(buildCommands).toContain('pnpm run smoke:electron-package')
+    const steps = workflow.jobs.publish.steps
+    const publishIndex = steps.findIndex((step: { run?: string }) =>
+      step.run?.includes('gh release create')
+    )
+    expect(publishIndex).toBeGreaterThan(0)
+    expect(steps[publishIndex - 1].run).toBe(
+      'node scripts/windows-fork-release.mjs verify'
+    )
+    expect(steps[publishIndex].run).toContain("'git/ref/tags/'")
+    expect(steps[publishIndex].run).toContain('--target "$SOURCE_SHA"')
+    expect(steps[publishIndex].run).toContain('--prerelease --latest=false')
+    expect(steps[publishIndex].env.GH_TOKEN).toBe(expression('github.token'))
+    expect(steps[publishIndex].run).not.toMatch(/latest\.yml|beta\.yml/)
+  })
+})
