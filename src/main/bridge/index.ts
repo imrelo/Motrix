@@ -518,7 +518,11 @@ export async function bootstrapBridge(args: {
         args.ytdlpResolveMedia,
         origin
       )
-    const resolveToHls = makeResolveToHls(args.pluginRegistry, args.pluginHost)
+    const resolveToHls = makeResolveToHls(
+      args.pluginRegistry,
+      args.pluginHost,
+      () => args.createTaskDeps.settingsManager.getEngine().userAgent
+    )
     const receiver = new BridgeReceiver({
       resolveToHls,
       mediaMetaStore: args.mediaMetaStore,

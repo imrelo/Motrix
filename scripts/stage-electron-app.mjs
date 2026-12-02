@@ -477,20 +477,40 @@ async function inventoryTree(directory) {
   return { files, bytes }
 }
 
+async function renameStage(source, destination) {
+  const delays = [50, 100, 200, 400, 800]
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(source, destination)
+      return
+    } catch (error) {
+      if (
+        process.platform !== 'win32' ||
+        !['EPERM', 'EBUSY'].includes(error?.code) ||
+        attempt >= delays.length
+      ) {
+        throw error
+      }
+      // Windows có thể khóa thư mục tạm sau khi ghi; chờ rồi thử lại rename.
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]))
+    }
+  }
+}
+
 async function replaceStageAtomically(stageRoot, temporaryRoot) {
   const backup = `${stageRoot}.previous-${process.pid}-${Date.now()}`
   let hadPrevious = false
   try {
-    await rename(stageRoot, backup)
+    await renameStage(stageRoot, backup)
     hadPrevious = true
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
   }
 
   try {
-    await rename(temporaryRoot, stageRoot)
+    await renameStage(temporaryRoot, stageRoot)
   } catch (error) {
-    if (hadPrevious) await rename(backup, stageRoot)
+    if (hadPrevious) await renameStage(backup, stageRoot)
     throw error
   }
   if (hadPrevious) await rm(backup, { recursive: true })

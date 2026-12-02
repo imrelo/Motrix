@@ -441,6 +441,93 @@ describe('BridgeReceiver', () => {
       meta: { suggestedFilename: 'out.mp4', qualityLabel: '1080p' },
     }
 
+    it.each([true, false])(
+      'offers the original captured HLS manifest to plugins (resolved: %s)',
+      async (claimed) => {
+        const resolved = {
+          kind: 'hls' as const,
+          playlist: '#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n',
+          baseUrl: 'https://media.example/list.m3u8',
+          container: 'mp4' as const,
+          requestPolicy: { hostPermissions: ['https://media.example/*'] },
+        }
+        const resolveToHls = vi.fn(async () => (claimed ? resolved : null))
+        const deps = fakeDeps({
+          ffmpegBinaryPath: '/configured/ffmpeg',
+          resolveToHls,
+        })
+        const receiver = new BridgeReceiver(deps as never)
+        const pipeline = receiver.hlsPipeline
+        if (!pipeline) throw new Error('HLS pipeline unavailable')
+        const raw = vi
+          .spyOn(pipeline, 'dispatch')
+          .mockResolvedValue({ taskId: 'raw-hls' })
+        const native = vi
+          .spyOn(pipeline, 'dispatchResolved')
+          .mockResolvedValue({ taskId: 'plugin-hls' })
+        const params = {
+          ...hlsSubmitParams,
+          selection: {
+            ...hlsSubmitParams.selection,
+            primary: {
+              ...hlsSubmitParams.selection.primary,
+              cookies: [
+                {
+                  name: 'session',
+                  value: 'captured-session',
+                  domain: 'example.com',
+                  path: '/',
+                  secure: false,
+                  httpOnly: true,
+                  sameSite: 'lax' as const,
+                },
+              ],
+            },
+          },
+        }
+        await expect(receiver.handle(params, extCtx)).resolves.toEqual({
+          taskId: claimed ? 'plugin-hls' : 'raw-hls',
+        })
+        expect(resolveToHls).toHaveBeenCalledWith(
+          hlsSubmitParams.selection.primary.url,
+          'session=captured-session',
+          { sourceKind: 'hls' }
+        )
+        expect(raw).toHaveBeenCalledTimes(claimed ? 0 : 1)
+        expect(native).toHaveBeenCalledTimes(claimed ? 1 : 0)
+        if (claimed) {
+          expect(native.mock.calls[0]?.[0].resolved).toBe(resolved)
+          expect(native.mock.calls[0]?.[0].sourceMeta).toMatchObject({
+            kind: 'hls',
+            extensionId: 'e',
+            browser: 'chromium',
+            pageUrl: params.source.pageUrl,
+            pageTitle: params.source.pageTitle,
+            qualityLabel: params.meta.qualityLabel,
+          })
+        }
+      }
+    )
+
+    it('does not fetch a raw manifest or create a task after HLS resolver failure', async () => {
+      const resolveToHls = vi.fn(async () => {
+        throw new Error('Resolution unavailable')
+      })
+      const deps = fakeDeps({
+        ffmpegBinaryPath: '/configured/ffmpeg',
+        resolveToHls,
+      })
+      const receiver = new BridgeReceiver(deps as never)
+      const pipeline = receiver.hlsPipeline
+      if (!pipeline) throw new Error('HLS pipeline unavailable')
+      const raw = vi.spyOn(pipeline, 'dispatch')
+      await expect(receiver.handle(hlsSubmitParams, extCtx)).rejects.toThrow(
+        'Resolution unavailable'
+      )
+      expect(raw).not.toHaveBeenCalled()
+      expect(deps.createTask).not.toHaveBeenCalled()
+    })
+
     const extCtx = {
       identity: {
         kind: 'extension' as const,

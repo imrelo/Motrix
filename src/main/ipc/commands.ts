@@ -447,7 +447,11 @@ export function buildCommandHandlers(ctx: CommandContext): CommandHandlerMap {
         )
       )
     },
-    resolveToHls: makeResolveToHls(pluginRegistry, pluginHost),
+    resolveToHls: makeResolveToHls(
+      pluginRegistry,
+      pluginHost,
+      () => settingsManager.getEngine().userAgent
+    ),
     dispatchHls: async (adapted: AdaptedResolvedHls) => {
       const pipeline =
         ctx.pageTransfers?.hls ?? bridgeManager.current?.hlsPipeline

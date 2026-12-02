@@ -1433,7 +1433,11 @@ async function main() {
     },
     () => bridgeRegistryReady
   )
-  const resolveToHls = makeResolveToHls(pluginRegistry, pluginHost)
+  const resolveToHls = makeResolveToHls(
+    pluginRegistry,
+    pluginHost,
+    () => settingsManager.getEngine().userAgent
+  )
 
   // ─── HTTP App ─────────────────────────────────────────────────
   const serverDirectoryService = new ServerDirectoryService(

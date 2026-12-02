@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -12,12 +13,18 @@ import {
 } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { stageElectronApp } from '../../scripts/stage-electron-app.mjs'
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...actual, rename: vi.fn(actual.rename) }
+})
 
 const temporaryRoots: string[] = []
 
 afterEach(async () => {
+  vi.mocked(rename).mockReset()
   await Promise.all(
     temporaryRoots.splice(0).map((root) => rm(root, { recursive: true }))
   )
@@ -374,6 +381,128 @@ describe('stageElectronApp', () => {
         contract: fixtureContract(),
       })
     ).rejects.toThrow('missing Electron build output')
+    expect(await readFile(manifestPath)).toEqual(previous)
+  })
+
+  it.skipIf(process.platform !== 'win32')(
+    'retries transient Windows locks before promoting a complete stage',
+    async () => {
+      const root = await createFixture()
+      const stageRoot = path.join(root, 'dist/electron-app')
+      const actual =
+        await vi.importActual<typeof import('node:fs/promises')>(
+          'node:fs/promises'
+        )
+      let promotions = 0
+      vi.mocked(rename).mockImplementation(async (source, destination) => {
+        if (destination === stageRoot && ++promotions <= 2) {
+          throw Object.assign(new Error('Temporary Windows lock'), {
+            code: promotions === 1 ? 'EPERM' : 'EBUSY',
+          })
+        }
+        return actual.rename(source, destination)
+      })
+
+      const result = await stageElectronApp({
+        repoRoot: root,
+        platform: 'win32',
+        arch: 'x64',
+        strict: true,
+        contract: fixtureContract(),
+      })
+
+      expect(promotions).toBe(3)
+      expect(result.stageRoot).toBe(stageRoot)
+      expect(
+        await readFile(path.join(stageRoot, 'dist/main/index.cjs'), 'utf8')
+      ).toBe(await readFile(path.join(root, 'dist/main/index.cjs'), 'utf8'))
+    }
+  )
+
+  it.skipIf(process.platform !== 'win32')(
+    'restores the previous stage after a persistent Windows promotion lock',
+    async () => {
+      const root = await createFixture()
+      const options = {
+        repoRoot: root,
+        platform: 'win32',
+        arch: 'x64',
+        strict: true,
+        contract: fixtureContract(),
+      }
+      const { stageRoot } = await stageElectronApp(options)
+      const entryPath = path.join(stageRoot, 'dist/main/index.cjs')
+      const previous = await readFile(entryPath)
+      await writeFixtureFile(
+        root,
+        'dist/main/index.cjs',
+        'module.exports = 2\n'
+      )
+      const actual =
+        await vi.importActual<typeof import('node:fs/promises')>(
+          'node:fs/promises'
+        )
+      const failure = Object.assign(new Error('Persistent Windows lock'), {
+        code: 'EPERM',
+      })
+      let promotions = 0
+      let rollbacks = 0
+      vi.mocked(rename).mockImplementation(async (source, destination) => {
+        if (destination === stageRoot) {
+          if (String(source).startsWith(`${stageRoot}.previous-`)) {
+            if (++rollbacks === 1) {
+              throw Object.assign(new Error('Temporary rollback lock'), {
+                code: 'EBUSY',
+              })
+            }
+          } else {
+            promotions += 1
+            throw failure
+          }
+        }
+        return actual.rename(source, destination)
+      })
+
+      await expect(stageElectronApp(options)).rejects.toBe(failure)
+      expect(promotions).toBe(6)
+      expect(rollbacks).toBe(2)
+      expect(await readFile(entryPath)).toEqual(previous)
+    }
+  )
+
+  it('does not retry permanent rename errors and restores the previous stage', async () => {
+    const root = await createFixture()
+    const options = {
+      repoRoot: root,
+      platform: 'win32',
+      arch: 'x64',
+      strict: true,
+      contract: fixtureContract(),
+    }
+    const { stageRoot } = await stageElectronApp(options)
+    const manifestPath = path.join(stageRoot, '.motrix-package-stage.json')
+    const previous = await readFile(manifestPath)
+    const actual =
+      await vi.importActual<typeof import('node:fs/promises')>(
+        'node:fs/promises'
+      )
+    const failure = Object.assign(new Error('Permanent rename failure'), {
+      code: 'ENOSPC',
+    })
+    let promotions = 0
+    vi.mocked(rename).mockImplementation(async (source, destination) => {
+      if (
+        destination === stageRoot &&
+        !String(source).startsWith(`${stageRoot}.previous-`)
+      ) {
+        promotions += 1
+        throw failure
+      }
+      return actual.rename(source, destination)
+    })
+
+    await expect(stageElectronApp(options)).rejects.toBe(failure)
+    expect(promotions).toBe(1)
     expect(await readFile(manifestPath)).toEqual(previous)
   })
 

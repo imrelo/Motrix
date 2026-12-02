@@ -2903,7 +2903,11 @@ async function initializeMainProcess(): Promise<void> {
       activeTaskInspectorActivityRuntime.runTaskMutation(ids, fn),
   })
   pageTransfers = transfers
-  const resolveToHls = makeResolveToHls(pluginRegistry, activePluginHost)
+  const resolveToHls = makeResolveToHls(
+    pluginRegistry,
+    activePluginHost,
+    () => settingsManager.getEngine().userAgent
+  )
   const shellYtdlpResolver = createShellYtdlpResolver({
     installation: ytdlpInstallation,
     getMediaSettings: () => settingsManager.getMedia(),

@@ -1,3 +1,4 @@
+import { ErrorCodes } from '@motrix/mdxp'
 import type { PluginManifest } from '@shared/types/plugin'
 import { describe, expect, it, vi } from 'vitest'
 import { makeResolveToHls } from './resolve-to-hls'
@@ -33,6 +34,101 @@ function fixture(overrides: Partial<PluginManifest> = {}) {
 }
 
 describe('plugin HLS resolver', () => {
+  it('reads the configured User-Agent for each command and preserves cookies', async () => {
+    const { host, entry } = fixture({
+      contributes: {
+        commands: [
+          {
+            id: 'example.hls.resolve',
+            title: 'Resolve',
+            public: true,
+            argsSchema: {
+              type: 'object',
+              properties: {
+                url: { type: 'string' },
+                userAgent: { type: 'string' },
+              },
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    })
+    let userAgent = 'Browser/1'
+    const resolve = makeResolveToHls(
+      { entries: () => [entry] },
+      host,
+      () => userAgent
+    )
+    await resolve('https://example.test/manifest.m3u8', 'session=value')
+    expect(host.invokeCommand).toHaveBeenLastCalledWith(
+      'example.hls',
+      'example.hls.resolve',
+      {
+        url: 'https://example.test/manifest.m3u8',
+        cookies: 'session=value',
+        userAgent: 'Browser/1',
+      }
+    )
+    userAgent = 'Browser/2'
+    await resolve('https://example.test/manifest.m3u8')
+    expect(host.invokeCommand.mock.calls.at(-1)?.[2]).toEqual({
+      url: 'https://example.test/manifest.m3u8',
+      userAgent: 'Browser/2',
+    })
+  })
+
+  it('does not add User-Agent to a strict legacy url-only command', async () => {
+    const { host, entry } = fixture({
+      contributes: {
+        commands: [
+          {
+            id: 'example.hls.resolve',
+            title: 'Resolve',
+            public: true,
+            argsSchema: {
+              type: 'object',
+              properties: { url: { type: 'string' } },
+              required: ['url'],
+              additionalProperties: false,
+            },
+          },
+        ],
+      },
+    })
+    const getUserAgent = vi.fn(() => 'Browser/1')
+    const resolve = makeResolveToHls(
+      { entries: () => [entry] },
+      host,
+      getUserAgent
+    )
+    await expect(
+      resolve('https://example.test/episode')
+    ).resolves.toMatchObject({ kind: 'hls' })
+    expect(host.invokeCommand).toHaveBeenLastCalledWith(
+      'example.hls',
+      'example.hls.resolve',
+      { url: 'https://example.test/episode' }
+    )
+    expect(getUserAgent).not.toHaveBeenCalled()
+  })
+
+  it('rejects failed captured HLS resolution without leaking the URL, while direct failures still decline', async () => {
+    const { resolve, host } = fixture()
+    host.invokeCommand.mockRejectedValue(
+      new Error('https://example.test/manifest.m3u8?secret=private')
+    )
+    await expect(
+      resolve('https://example.test/manifest.m3u8', undefined, {
+        sourceKind: 'hls',
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCodes.CapabilityNotSupported,
+      data: { retryable: true },
+    })
+    await expect(resolve('https://example.test/episode')).resolves.toBeNull()
+  })
+
   it('derives policy from the manifest rather than guest output and omits absent cookies', async () => {
     const { resolve, host } = fixture()
     const result = await resolve('https://example.test/episode')

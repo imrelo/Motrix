@@ -3,6 +3,7 @@ import {
   admitMediaRequest,
   type MediaRequestPolicy,
 } from '@core/media/media-request-policy'
+import { ErrorCodes, makeMdxpError } from '@motrix/mdxp'
 import {
   type PluginHlsResult,
   pluginHlsResultSchema,
@@ -16,14 +17,16 @@ export type ResolvedHls = PluginHlsResult & {
 }
 export type ResolveToHls = (
   url: string,
-  cookieHeader?: string
+  cookieHeader?: string,
+  options?: { sourceKind: 'hls' }
 ) => Promise<ResolvedHls | null>
 
 export function makeResolveToHls(
   registry: Pick<PluginRegistry, 'entries'>,
-  host: Pick<PluginHost, 'activate' | 'invokeCommand'>
+  host: Pick<PluginHost, 'activate' | 'invokeCommand'>,
+  getUserAgent?: () => string | undefined
 ): ResolveToHls {
-  return async (url, cookieHeader) => {
+  return async (url, cookieHeader, options) => {
     const candidates = registry
       .entries()
       .filter(
@@ -46,16 +49,33 @@ export function makeResolveToHls(
             ? 1
             : 0
       })
+    let failed = false
     for (const entry of candidates) {
       let value: unknown
       try {
+        const schema = entry.manifest.contributes.commands?.find(
+          (command) => command.id === `${entry.manifest.id}.resolve`
+        )?.argsSchema
+        const acceptsUserAgent =
+          schema !== null &&
+          typeof schema === 'object' &&
+          'properties' in schema &&
+          schema.properties !== null &&
+          typeof schema.properties === 'object' &&
+          Object.hasOwn(schema.properties, 'userAgent')
+        const userAgent = acceptsUserAgent ? getUserAgent?.() : undefined
         await host.activate(entry.manifest.id)
         value = await host.invokeCommand(
           entry.manifest.id,
           `${entry.manifest.id}.resolve`,
-          cookieHeader ? { url, cookies: cookieHeader } : { url }
+          {
+            url,
+            ...(cookieHeader ? { cookies: cookieHeader } : {}),
+            ...(userAgent ? { userAgent } : {}),
+          }
         )
       } catch {
+        failed = true
         continue
       }
       if (
@@ -91,6 +111,13 @@ export function makeResolveToHls(
       if (resolved.audio)
         admitMediaRequest(resolved.audio.baseUrl, requestPolicy)
       return { ...resolved, requestPolicy }
+    }
+    if (failed && options?.sourceKind === 'hls') {
+      throw makeMdxpError(
+        ErrorCodes.CapabilityNotSupported,
+        'HLS source resolution failed. Check the configured User-Agent and retry.',
+        { retryable: true }
+      )
     }
     return null
   }

@@ -429,18 +429,22 @@ export class BridgeReceiver {
     params: DownloadSubmitParams
   ): Promise<{ taskId: string }> {
     if (
-      adapted.kind === 'direct' &&
-      !parseQualityHint(params.meta.qualityLabel) &&
+      (adapted.kind === 'hls' ||
+        (adapted.kind === 'direct' &&
+          !parseQualityHint(params.meta.qualityLabel))) &&
       this.deps.resolveToHls
     ) {
       const cookies =
-        params.selection.kind === 'direct'
+        params.selection.kind === 'direct' || params.selection.kind === 'hls'
           ? params.selection.primary.cookies
           : []
-      const resolved = await this.deps.resolveToHls(
-        adapted.primaryUrl,
-        serializeCookieHeader(cookies) || undefined
-      )
+      const cookieHeader = serializeCookieHeader(cookies) || undefined
+      const resolved =
+        adapted.kind === 'hls'
+          ? await this.deps.resolveToHls(adapted.manifestUrl, cookieHeader, {
+              sourceKind: 'hls',
+            })
+          : await this.deps.resolveToHls(adapted.primaryUrl, cookieHeader)
       if (resolved) {
         if (!this.hlsDash)
           throw new BridgeReceiverError(
