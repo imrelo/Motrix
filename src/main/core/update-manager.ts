@@ -1,6 +1,9 @@
 import type { EventBus } from '@core/events/event-bus'
 import { getLogger } from '@core/logger'
-import { isVersionAllowedForChannel } from '@shared/app-update-channel'
+import {
+  isForkHlsVersion,
+  isVersionAllowedForBuild,
+} from '@shared/app-update-channel'
 import { type EventChannel, Events } from '@shared/protocol/events'
 import type {
   AppUpdateProgress,
@@ -89,7 +92,13 @@ export class UpdateManager {
     this.updater.autoInstallOnAppQuit = false
     const baseIsUpdateSupported = this.updater.isUpdateSupported
     this.updater.isUpdateSupported = async (updateInfo) => {
-      if (!isVersionAllowedForChannel(updateInfo.version, this.channel)) {
+      if (
+        !isVersionAllowedForBuild(
+          updateInfo.version,
+          this.state.currentVersion,
+          this.channel
+        )
+      ) {
         return false
       }
       return baseIsUpdateSupported(updateInfo)
@@ -260,7 +269,13 @@ export class UpdateManager {
           this.transitionToError('Update metadata did not include a version')
           break
         }
-        if (!isVersionAllowedForChannel(info.version, this.channel)) {
+        if (
+          !isVersionAllowedForBuild(
+            info.version,
+            this.state.currentVersion,
+            this.channel
+          )
+        ) {
           this.transitionToError(
             `Update version ${info.version} is not allowed on the ${this.channel} channel`
           )
@@ -322,8 +337,13 @@ export class UpdateManager {
   }
 
   private configureUpdaterChannel(): void {
-    this.updater.channel = this.channel === 'stable' ? 'latest' : 'beta'
-    this.updater.allowPrerelease = this.channel === 'beta'
+    const forkHls = isForkHlsVersion(this.state.currentVersion)
+    this.updater.channel = forkHls
+      ? 'hls'
+      : this.channel === 'stable'
+        ? 'latest'
+        : 'beta'
+    this.updater.allowPrerelease = forkHls || this.channel === 'beta'
     // electron-updater's channel setter turns this on implicitly. Motrix uses
     // roll-forward-only channel changes to avoid application/data downgrades.
     this.updater.allowDowngrade = false
