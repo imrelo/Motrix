@@ -71,4 +71,32 @@ describe('Windows fork publication boundary', () => {
     expect(steps[publishIndex].env.GH_TOKEN).toBe(expression('github.token'))
     expect(steps[publishIndex].run).not.toMatch(/latest\.yml|beta\.yml/)
   })
+
+  it('configures and verifies the fork update authority before release assembly', () => {
+    const steps = workflow.jobs.build.steps
+    const configure = steps.findIndex(
+      (step: { run?: string }) =>
+        step.run === 'node scripts/windows-fork-release.mjs configure'
+    )
+    const pack = steps.findIndex((step: { run?: string }) =>
+      step.run?.includes('electron-builder --win nsis zip')
+    )
+    const verify = steps.filter(
+      (step: { run?: string }) =>
+        step.run === 'node ../scripts/windows-fork-release.mjs verify-package'
+    )
+    expect(configure).toBeGreaterThan(0)
+    expect(configure).toBeLessThan(pack)
+    expect(steps[configure].env.CONFIG_FILE).toBe(
+      'source/electron-builder.json'
+    )
+    expect(
+      verify.map((step: { env: { APP_DIR: string } }) => step.env.APP_DIR)
+    ).toEqual(['release/win-unpacked', 'release/zip-verify'])
+    const publisher = workflow.jobs.publish.steps.find(
+      (step: { run?: string }) => step.run?.includes('gh release create')
+    )
+    expect(publisher.run).toContain('release-bundle/*.blockmap')
+    expect(publisher.run).toContain('release-bundle/*.yml')
+  })
 })
