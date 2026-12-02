@@ -604,6 +604,91 @@ describe('UpdateManager', () => {
   })
 })
 
+describe('UpdateManager for the HLS fork', () => {
+  function setup(supported = true) {
+    const updater = createFakeUpdater()
+    const manager = new UpdateManager({
+      eventBus: new EventBus(),
+      updater,
+      currentVersion: '2.5.1-hls.3',
+      channel: 'stable',
+      supported,
+    })
+    return { updater, manager }
+  }
+
+  it('uses the HLS feed through an explicit check, download and install', async () => {
+    const { updater, manager } = setup()
+    expect(updater.channel).toBe('hls')
+    expect(updater.allowPrerelease).toBe(true)
+    expect(updater.allowDowngrade).toBe(false)
+    expect(updater.autoDownload).toBe(false)
+    expect(updater.autoInstallOnAppQuit).toBe(false)
+    await expect(
+      updater.isUpdateSupported(supportInfo('2.5.1-hls.4'))
+    ).resolves.toBe(true)
+
+    await manager.check()
+    updater.fire('update-available', supportInfo('2.5.1-hls.4'))
+    await manager.download()
+    updater.fire('update-downloaded', supportInfo('2.5.1-hls.4'))
+    manager.install()
+
+    expect(manager.getState()).toMatchObject({
+      phase: 'installing',
+      currentVersion: '2.5.1-hls.3',
+      availableVersion: '2.5.1-hls.4',
+    })
+    expect(updater.checkForUpdates).toHaveBeenCalledOnce()
+    expect(updater.downloadUpdate).toHaveBeenCalledOnce()
+    expect(updater.quitAndInstall).toHaveBeenCalledOnce()
+  })
+
+  it('keeps HLS isolated when the saved stable/beta preference changes', async () => {
+    const { updater, manager } = setup()
+    manager.setChannel('beta')
+    expect(updater.channel).toBe('hls')
+    expect(updater.allowDowngrade).toBe(false)
+    for (const version of ['2.5.2', '2.5.2-beta.1', '2.5.1-hls.4\n']) {
+      await expect(
+        updater.isUpdateSupported(supportInfo(version))
+      ).resolves.toBe(false)
+      updater.fire('update-available', supportInfo(version))
+      expect(manager.getState().phase).toBe('error')
+    }
+    manager.setChannel('stable')
+    expect(updater.channel).toBe('hls')
+  })
+
+  it('retains the backend support veto without enabling downgrades', async () => {
+    const backend = createFakeUpdater()
+    backend.isUpdateSupported = vi.fn().mockResolvedValue(false)
+    new UpdateManager({
+      eventBus: new EventBus(),
+      updater: backend,
+      currentVersion: '2.5.1-hls.3',
+      channel: 'beta',
+    })
+    await expect(
+      backend.isUpdateSupported(supportInfo('2.5.1-hls.2'))
+    ).resolves.toBe(false)
+    expect(backend.allowDowngrade).toBe(false)
+  })
+
+  it('does not activate the fork backend when updates are unsupported', () => {
+    const { updater, manager } = setup(false)
+    manager.setChannel('beta')
+    updater.fire('update-available', supportInfo('2.5.1-hls.4'))
+    expect(manager.getState()).toEqual({
+      phase: 'unsupported',
+      currentVersion: '2.5.1-hls.3',
+    })
+    expect(updater.channel).toBeNull()
+    expect(updater.allowPrerelease).toBe(false)
+    expect(updater.checkForUpdates).not.toHaveBeenCalled()
+  })
+})
+
 function supportInfo(version: string) {
   return {
     version,
