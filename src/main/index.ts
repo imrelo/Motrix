@@ -6,6 +6,7 @@ import { createDownloadDirectories } from '@core/bridge-receiver/download-direct
 import { Aria2SegmentClient } from '@core/download/aria2-segment-client'
 import { Aria2Adapter } from '@core/engine/aria2/aria2-adapter'
 import { Aria2ConfigBuilder } from '@core/engine/aria2/aria2-config-builder'
+import { dnsNetworkSignature } from '@core/engine/aria2/aria2-network-dns'
 import { Aria2ProcessManager } from '@core/engine/aria2/aria2-process-manager'
 import { Aria2RpcClient } from '@core/engine/aria2/aria2-rpc-client'
 import { Aria2TrustStore } from '@core/engine/aria2/aria2-trust-store'
@@ -52,6 +53,7 @@ import { newTaskId } from '@core/lib/ids'
 import { getLogger } from '@core/logger'
 import { MediaSelectionQueue } from '@core/media/media-selection-queue'
 import { MediaSelectionRecords } from '@core/media/media-selection-records'
+import { makeResolveMedia } from '@core/media/page-resolver'
 import {
   createPageTransfers,
   type PageTransfers,
@@ -77,7 +79,7 @@ import { PluginInstaller } from '@core/plugin/install/plugin-installer'
 import { PluginHttpClient } from '@core/plugin/network/plugin-http-client'
 import { PluginRegistry } from '@core/plugin/plugin-registry'
 import { RegistryClient } from '@core/plugin/registry/registry-client'
-import { makeResolveToHls } from '@core/plugin/resolve-to-hls'
+import { makePluginMediaPreview } from '@core/plugin/resolve-to-hls'
 import type { PluginHookRuntime } from '@core/plugin/runtime/plugin-hook-runtime'
 import { createPluginRuntime } from '@core/plugin/runtime/runtime-factory'
 import { PluginRuntimeStartupCoordinator } from '@core/plugin/runtime/startup-coordinator'
@@ -148,7 +150,7 @@ import {
   TrackerSyncer,
 } from '@core/tracker'
 import { TaskTrackerRepository } from '@core/tracker/task-tracker-repository'
-import type { NatManager } from '@motrix/nat'
+import { type NatManager, NetworkMonitor } from '@motrix/nat'
 import { isForkHlsVersion } from '@shared/app-update-channel'
 import { APP_ID } from '@shared/constants'
 import { DEFAULT_LOCALE, type SupportedLocale } from '@shared/constants/locales'
@@ -2177,7 +2179,19 @@ async function initializeMainProcess(): Promise<void> {
   // The renderer needs time to load JS bundles and render React.
   // Use that window to set up IPC handlers and core services.
 
-  rpcClient = new Aria2RpcClient(transport, protocol, engineSettings.rpcSecret)
+  const networkMonitor = new NetworkMonitor()
+  rpcClient = new Aria2RpcClient(
+    transport,
+    protocol,
+    engineSettings.rpcSecret,
+    // Route metrics can change on Windows while all interfaces stay up.
+    () =>
+      dnsNetworkSignature(
+        process.platform === 'win32'
+          ? networkMonitor.snapshot().hash
+          : undefined
+      )
+  )
   aria2Adapter = new Aria2Adapter(rpcClient, undefined, () =>
     settingsManager.getEngine()
   )
@@ -2559,6 +2573,7 @@ async function initializeMainProcess(): Promise<void> {
   )
 
   const natStack = createNatManager({
+    networkMonitor,
     eventBus,
     settingsManager,
     isEngineReady: () => supervisor.getState() === EngineState.Ready,
@@ -2903,7 +2918,6 @@ async function initializeMainProcess(): Promise<void> {
       activeTaskInspectorActivityRuntime.runTaskMutation(ids, fn),
   })
   pageTransfers = transfers
-  const resolveToHls = makeResolveToHls(pluginRegistry, activePluginHost)
   const shellYtdlpResolver = createShellYtdlpResolver({
     installation: ytdlpInstallation,
     getMediaSettings: () => settingsManager.getMedia(),
@@ -2940,7 +2954,13 @@ async function initializeMainProcess(): Promise<void> {
       directResourceProxyPolicy: appliedDownloadProxyPolicy,
     }
     const createTaskDeps = {
-      resolveToHls,
+      resolveMedia: makeResolveMedia(
+        pluginRegistry,
+        activePluginHost,
+        ytdlpResolveMedia,
+        'desktop',
+        () => settingsManager.getEngine().userAgent
+      ),
       dispatchHls: async (
         adapted: import('@core/bridge-receiver/pipelines/hls-dash-pipeline').AdaptedResolvedHls
       ) => {
@@ -3270,6 +3290,11 @@ async function initializeMainProcess(): Promise<void> {
     events: eventBus,
     userDataDir: platform.userDataDir,
     tool: shellYtdlpResolver,
+    pluginPreview: makePluginMediaPreview(
+      pluginRegistry,
+      activePluginHost,
+      () => settingsManager.getEngine().userAgent
+    ),
     validateRoute: (proxy) => {
       if (
         proxy?.trim() &&

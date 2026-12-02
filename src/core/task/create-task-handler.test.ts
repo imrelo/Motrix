@@ -3201,26 +3201,110 @@ describe('handleCreateTask resolved HLS seam', () => {
     requestPolicy: { hostPermissions: ['https://media.example/*'] },
   }
 
+  it('hands a pasted manifest to the plugin before creating an HTTP download', async () => {
+    const deps = makeDeps()
+    const uri = 'https://media.example/video.m3u8?session=fixture'
+    const resolveMedia = vi.fn(async () => resolved)
+    const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+    await handleCreateTask(
+      { ...httpRequest(), uris: [uri] },
+      { ...deps, resolveMedia, dispatchHls }
+    )
+    expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(uri)
+    expect(dispatchHls).toHaveBeenCalledOnce()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it('forwards a named source without translating it into a height', async () => {
+    const deps = makeDeps()
+    const resolveMedia = vi.fn(async () => resolved)
+    const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+    await handleCreateTask(
+      { ...httpRequest(), parseAsVideo: true, mediaSourceId: 'dubbed_v2' },
+      {
+        ...deps,
+        resolveMedia,
+        dispatchHls,
+      }
+    )
+    expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(
+      'https://a/b',
+      undefined,
+      { sourceId: 'dubbed_v2' }
+    )
+    expect(dispatchHls).toHaveBeenCalledOnce()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it('rejects a selected source when its plugin is unavailable', async () => {
+    const deps = makeDeps()
+    await expect(
+      handleCreateTask(
+        { ...httpRequest(), mediaSourceId: 'dubbed_v2' },
+        { ...deps, resolveMedia: async () => null, dispatchHls: vi.fn() }
+      )
+    ).rejects.toThrow()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it.each([1080, 2160])(
+    'routes plugin preview quality %i through native HLS instead of yt-dlp',
+    async (height) => {
+      const deps = makeDeps()
+      const resolveMedia = vi.fn(async () => resolved)
+      const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+      const result = await handleCreateTask(
+        { ...httpRequest(), mediaHeight: height, parseAsVideo: true },
+        {
+          ...deps,
+          resolveMedia,
+          dispatchHls,
+        }
+      )
+      expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(
+        'https://a/b',
+        undefined,
+        { exactHeight: height }
+      )
+      expect(dispatchHls).toHaveBeenCalledOnce()
+      expect(deps.addUri).not.toHaveBeenCalled()
+      expect(result.taskId).toBeTruthy()
+    }
+  )
+
+  it('does not save page HTML when a claimed plugin declines the selected media', async () => {
+    const deps = makeDeps()
+    await expect(
+      handleCreateTask(
+        { ...httpRequest(), mediaHeight: 2160, parseAsVideo: true },
+        {
+          ...deps,
+          resolveMedia: async () => null,
+          dispatchHls: vi.fn(),
+        }
+      )
+    ).rejects.toThrow()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
   it('dispatches native HLS with the reserved task ID, receipt and resolved directory', async () => {
     const deps = makeDeps({ prepareSaveDir: async () => '/resolved' })
-    const resolveToHls = vi.fn(async () => resolved)
+    const resolveMedia = vi.fn(async () => resolved)
     const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
     const hook = vi.fn()
     const probe = vi.fn()
     const requestId = uuidv7()
-    const resolveMedia = vi.fn()
     const result = await handleCreateTask(
       { ...httpRequest(), requestId },
       {
         ...deps,
-        resolveToHls,
-        dispatchHls,
         resolveMedia,
+        dispatchHls,
         orchestrator: { runBeforeCreateHttp: hook } as never,
         directResourceValidator: { capture: probe, probe },
       }
     )
-    expect(resolveToHls).toHaveBeenCalledWith('https://a/b')
+    expect(resolveMedia).toHaveBeenCalledWith('https://a/b')
     expect(dispatchHls).toHaveBeenCalledOnce()
     expect(dispatchHls.mock.calls[0][0]).toMatchObject({
       taskId: result.taskId,
@@ -3233,7 +3317,7 @@ describe('handleCreateTask resolved HLS seam', () => {
       },
       resolved,
     })
-    for (const fn of [deps.addUri, hook, probe, resolveMedia])
+    for (const fn of [deps.addUri, hook, probe])
       expect(fn).not.toHaveBeenCalled()
   })
 
@@ -3268,7 +3352,7 @@ describe('handleCreateTask resolved HLS seam', () => {
     const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
     const result = await handleCreateTask(
       { ...httpRequest(), requestId, filename: 'My clip.webm' },
-      { ...deps, resolveToHls: async () => resolved, dispatchHls },
+      { ...deps, resolveMedia: async () => resolved, dispatchHls },
       { selectionTaskId: requestId }
     )
     expect(result.taskId).toBe(requestId)
@@ -3305,7 +3389,6 @@ describe('handleCreateTask resolved HLS seam', () => {
     'preserves yt-dlp routing for $name instead of using the HLS candidate',
     async ({ uri, request, options }) => {
       const deps = makeDeps()
-      const resolveToHls = vi.fn(async () => resolved)
       const dispatchHls = vi.fn()
       const resolveMedia = vi.fn(async () => ({
         kind: 'mux' as const,
@@ -3319,13 +3402,11 @@ describe('handleCreateTask resolved HLS seam', () => {
         {
           ...deps,
           allowManualPageExtraction: true,
-          resolveToHls,
           dispatchHls,
           resolveMedia,
           dispatchMux,
         }
       )
-      expect(resolveToHls).not.toHaveBeenCalled()
       expect(dispatchHls).not.toHaveBeenCalled()
       expect(resolveMedia).toHaveBeenCalledWith(uri, undefined, options)
       expect(dispatchMux).toHaveBeenCalledOnce()
@@ -3340,15 +3421,14 @@ describe('handleCreateTask resolved HLS seam', () => {
       'https://www.youtube.com/watch?v=fixture',
       'https://mirror.example/file.mp4',
     ]
-    const resolveToHls = vi.fn(async () => resolved)
     const dispatchHls = vi.fn()
     const resolveMedia = vi.fn()
     const dispatchMux = vi.fn()
     await handleCreateTask(
       { ...httpRequest(), uris },
-      { ...deps, resolveToHls, dispatchHls, resolveMedia, dispatchMux }
+      { ...deps, dispatchHls, resolveMedia, dispatchMux }
     )
-    for (const fn of [resolveToHls, dispatchHls, resolveMedia, dispatchMux])
+    for (const fn of [dispatchHls, resolveMedia, dispatchMux])
       expect(fn).not.toHaveBeenCalled()
     expect(deps.addUri).toHaveBeenCalledOnce()
     expect(deps.addUri.mock.calls[0][0]).toEqual(uris)
@@ -3359,7 +3439,7 @@ describe('handleCreateTask resolved HLS seam', () => {
     const dispatchHls = vi.fn()
     await handleCreateTask(httpRequest(), {
       ...deps,
-      resolveToHls: async () => null,
+      resolveMedia: async () => null,
       dispatchHls,
     })
     expect(dispatchHls).not.toHaveBeenCalled()
@@ -3372,7 +3452,7 @@ describe('handleCreateTask resolved HLS seam', () => {
     await expect(
       handleCreateTask(httpRequest(), {
         ...deps,
-        resolveToHls: async () => resolved,
+        resolveMedia: async () => resolved,
         dispatchHls: async () => {
           throw failure
         },
@@ -3654,6 +3734,7 @@ describe('handleCreateTask mux pre-resolve seam', () => {
   it.each([
     {
       name: 'ordinary unknown URL',
+      resolveExpected: true,
       uris: ['https://example.com/page'],
       checked: false,
       localForm: true,
@@ -3672,6 +3753,7 @@ describe('handleCreateTask mux pre-resolve seam', () => {
     },
     {
       name: 'remote creator',
+      resolveExpected: true,
       uris: ['https://example.com/page'],
       checked: true,
       localForm: false,
@@ -3692,7 +3774,7 @@ describe('handleCreateTask mux pre-resolve seam', () => {
     },
   ])(
     'keeps $name on the normal engine path',
-    async ({ uris, checked, localForm, source }) => {
+    async ({ uris, checked, localForm, source, resolveExpected }) => {
       const deps = makeDeps()
       const resolveMedia = vi.fn()
       await handleCreateTask(
@@ -3700,7 +3782,9 @@ describe('handleCreateTask mux pre-resolve seam', () => {
         { ...deps, resolveMedia, allowManualPageExtraction: localForm },
         source ? { source } : {}
       )
-      expect(resolveMedia).not.toHaveBeenCalled()
+      if (resolveExpected)
+        expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(uris[0])
+      else expect(resolveMedia).not.toHaveBeenCalled()
       expect(deps.addUri.mock.calls[0]?.[0]).toEqual(uris)
     }
   )

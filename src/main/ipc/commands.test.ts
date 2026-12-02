@@ -3385,7 +3385,7 @@ describe('CreateTask media resolution fallback', () => {
         forcePageExtraction: true,
       })
       await handlers[Commands.CreateTask]?.(request)
-      expect(resolver).toHaveBeenCalledTimes(1)
+      expect(resolver).toHaveBeenCalledTimes(route === 'live bridge' ? 2 : 1)
     }
   )
 })
