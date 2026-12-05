@@ -16,6 +16,7 @@ import type {
   LegacyCheckpointImport,
   LegacyCheckpointReconcile,
 } from '@shared/schemas/legacy-checkpoint'
+import type { TaskServerConnection } from '@shared/schemas/task-connections'
 import type {
   EngineCapability,
   EngineFeatureReport,
@@ -54,6 +55,7 @@ import type { Aria2RpcClient } from './aria2-rpc-client'
 import { recommend } from './aria2-tuning'
 import { isConnectionLimitRangeError, isNotFoundError } from './error-utils'
 import { prepareAria2TaskCookies } from './task-cookies'
+import { Aria2RawServersSchema } from './types'
 
 /**
  * Per-multicall cap for removeDownloadResults. One unbounded batch must
@@ -756,6 +758,50 @@ export class Aria2Adapter implements EngineAdapter {
       // "no peers" placeholder without branching on adapter errors.
       return []
     }
+  }
+
+  async getTaskServers(engineTaskId: string): Promise<TaskServerConnection[]> {
+    let raw: unknown
+    try {
+      raw = await this.rpc.getServers(engineTaskId)
+    } catch (error) {
+      if (isNotFoundError(error)) return []
+      throw error
+    }
+    const rows: TaskServerConnection[] = []
+    const occurrences = new Map<string, number>()
+    for (const file of Aria2RawServersSchema.parse(raw)) {
+      if (!/^\d+$/.test(file.index)) continue
+      const fileIndex = Number(file.index)
+      if (!Number.isSafeInteger(fileIndex) || fileIndex <= 0) continue
+      for (const server of file.servers) {
+        let endpoint: string
+        try {
+          const url = new URL(server.currentUri || server.uri)
+          if (!['http:', 'https:', 'ftp:', 'sftp:'].includes(url.protocol))
+            continue
+          if (!url.hostname) continue
+          endpoint = `${url.protocol}//${url.host}`
+        } catch {
+          continue
+        }
+        const speed =
+          typeof server.downloadSpeed === 'string' &&
+          /^\d+(?:\.\d+)?$/.test(server.downloadSpeed)
+            ? Number(server.downloadSpeed)
+            : Number.NaN
+        const key = `${fileIndex}:${endpoint}`
+        const occurrence = occurrences.get(key) ?? 0
+        occurrences.set(key, occurrence + 1)
+        rows.push({
+          id: `${key}:${occurrence}`,
+          fileIndex,
+          endpoint,
+          downloadSpeed: Number.isFinite(speed) && speed >= 0 ? speed : null,
+        })
+      }
+    }
+    return rows
   }
 
   async getTaskPieces(engineTaskId: string): Promise<TaskPiecesResult | null> {

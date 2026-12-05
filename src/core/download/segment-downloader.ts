@@ -8,6 +8,7 @@ import type {
   MediaPart,
   SegmentPlan,
 } from '@core/media/segment-plan'
+import type { TaskConnection } from '@shared/schemas/task-connections'
 import { segmentFraction } from '@shared/utils/media-progress'
 
 // ---------------------------------------------------------------------------
@@ -111,6 +112,11 @@ interface Job {
   /** How many re-add attempts remain after the first failure. */
   retriesLeft: number
   knownSize?: number
+  status: TaskConnection['status']
+  downloadedBytes: number
+  downloadSpeed: number | null
+  attempt: number
+  gid?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +213,7 @@ export class SegmentDownloader {
 
   /** Maps a live gid → its Job record. */
   private readonly activeJobs = new Map<string, Job>()
+  private jobs: Job[] = []
   /** Set of all gids currently in-flight (submitted but not yet complete/error). */
   private readonly activeGids = new Set<string>()
   /** Terminal gids whose durable result deletion has not settled yet. */
@@ -257,6 +264,26 @@ export class SegmentDownloader {
   /** Count of in-flight segment gids (allocation-free — for progress polling). */
   getActiveGidCount(): number {
     return this.activeGids.size
+  }
+
+  getConnections(): Omit<TaskConnection, 'stream'>[] {
+    return this.jobs.map((job) => {
+      const paused =
+        (this.paused ||
+          (job.gid !== undefined && this.pausedGids.has(job.gid))) &&
+        job.status !== 'completed' &&
+        job.status !== 'error'
+      return {
+        id: String(job.jobIndex),
+        index: job.jobIndex,
+        kind: job.kind,
+        status: paused ? 'paused' : job.status,
+        downloadedBytes: job.downloadedBytes,
+        totalBytes: job.knownSize ?? null,
+        downloadSpeed: paused ? 0 : job.downloadSpeed,
+        attempt: job.attempt,
+      }
+    })
   }
 
   private async pauseActiveGid(gid: string): Promise<void> {
@@ -352,6 +379,8 @@ export class SegmentDownloader {
           this.slotGids.add(gid)
         }
         try {
+          const job = this.activeJobs.get(gid)
+          if (job) job.downloadSpeed = null
           await controlGid(gid)
           this.pausedGids.delete(gid)
         } catch (error) {
@@ -437,6 +466,7 @@ export class SegmentDownloader {
 
     // Build a flat ordered job list: [init?, seg0, seg1, ...]
     const jobs: Job[] = []
+    this.jobs = jobs
     let jobIndex = 0
 
     if (plan.init) {
@@ -446,6 +476,10 @@ export class SegmentDownloader {
         part: plan.init,
         outPath: path.join(this.tmpDir, padIndex(jobIndex)),
         retriesLeft: MAX_SELF_RETRIES,
+        status: 'queued',
+        downloadedBytes: 0,
+        downloadSpeed: null,
+        attempt: 0,
       })
       jobIndex++
     }
@@ -457,6 +491,10 @@ export class SegmentDownloader {
         part: seg,
         outPath: path.join(this.tmpDir, padIndex(jobIndex)),
         retriesLeft: MAX_SELF_RETRIES,
+        status: 'queued',
+        downloadedBytes: 0,
+        downloadSpeed: null,
+        attempt: 0,
       })
       jobIndex++
     }
@@ -489,6 +527,9 @@ export class SegmentDownloader {
 
         const fail = (err: Error) => {
           this.cancelled = true
+          for (const job of jobs) {
+            if (job.status !== 'completed') job.downloadSpeed = 0
+          }
           this.stopPolling()
           this.rejectRun = null
           reject(err)
@@ -545,6 +586,9 @@ export class SegmentDownloader {
           this.activeGids.delete(gid)
           this.pausedGids.delete(gid)
           this.settlingGids.add(gid)
+          job.status = 'completed'
+          job.downloadSpeed = 0
+          job.downloadedBytes = job.knownSize ?? job.downloadedBytes
           const operation = (async () => {
             const ls = lastSeen.get(gid)
             // A prior poll may have seen an unknown length. Read the final
@@ -562,6 +606,7 @@ export class SegmentDownloader {
                 0
             )
             recordSize(job, size)
+            job.downloadedBytes = size
             await this.purgeResult(gid)
             this.settlingGids.delete(gid)
             if (this.cancelled) return
@@ -589,6 +634,9 @@ export class SegmentDownloader {
           this.activeGids.delete(gid)
           this.pausedGids.delete(gid)
           this.settlingGids.add(gid)
+          job.status = job.retriesLeft > 0 ? 'retrying' : 'error'
+          job.downloadedBytes = 0
+          job.downloadSpeed = 0
           // A retry restarts this segment from zero; drop its cached bytes so
           // the active sum reflects only live in-flight segments.
           lastSeen.delete(gid)
@@ -660,6 +708,8 @@ export class SegmentDownloader {
                 if (!s) {
                   const previous = lastSeen.get(gid)
                   if (previous) previous.downloadSpeed = undefined
+                  const job = this.activeJobs.get(gid)
+                  if (job) job.downloadSpeed = null
                 } else {
                   const job = this.activeJobs.get(gid)
                   if (!job || this.cancelled) continue
@@ -669,6 +719,13 @@ export class SegmentDownloader {
                     totalBytes > 0
                       ? Math.min(totalBytes, safeBytes(s.completedLength))
                       : safeBytes(s.completedLength)
+                  job.downloadedBytes = downloadedBytes
+                  job.downloadSpeed =
+                    s.downloadSpeed !== undefined &&
+                    Number.isFinite(s.downloadSpeed) &&
+                    s.downloadSpeed >= 0
+                      ? s.downloadSpeed
+                      : null
                   lastSeen.set(gid, {
                     completed: downloadedBytes,
                     total: totalBytes,
@@ -700,6 +757,8 @@ export class SegmentDownloader {
             return
           }
           running++
+          job.attempt++
+          job.downloadSpeed = null
           const partHeaders = buildHeaders(job.part, headers)
           const operation = (async () => {
             let gid: string
@@ -716,6 +775,8 @@ export class SegmentDownloader {
               })
             } catch (err) {
               running--
+              job.status = 'error'
+              job.downloadSpeed = 0
               this.releaseSharedSlot()
               if (!this.cancelled) fail(err as Error)
               return
@@ -727,6 +788,8 @@ export class SegmentDownloader {
               return
             }
             this.activeJobs.set(gid, job)
+            job.gid = gid
+            job.status = 'downloading'
             this.activeGids.add(gid)
             if (this.slots) this.slotGids.add(gid)
             if (this.paused) await this.pauseActiveGid(gid)
@@ -754,6 +817,8 @@ export class SegmentDownloader {
               this.heldSlots++
               this.slotGids.add(gid)
               this.pausedGids.delete(gid)
+              const job = this.activeJobs.get(gid)
+              if (job) job.downloadSpeed = null
               const operation = this.resumeGid(gid).catch((error: Error) => {
                 this.releaseSharedGid(gid)
                 if (!this.cancelled) fail(error)
@@ -804,6 +869,7 @@ export class SegmentDownloader {
     this.activeGids.clear()
     this.settlingGids.clear()
     this.activeJobs.clear()
+    this.jobs = []
     this.slotGids.clear()
     while (this.heldSlots > 0) this.releaseSharedSlot()
   }

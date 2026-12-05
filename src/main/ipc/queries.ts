@@ -34,9 +34,11 @@ import type {
   TransferStatsRuntime,
 } from '@core/stats'
 import { createGetTaskHttpRetryAvailabilityHandler } from '@core/task/direct-task-retry'
+import { createGetTaskConnectionsHandler } from '@core/task/get-task-connections'
 import { createGetTaskPeersHandler } from '@core/task/get-task-peers'
 import { createGetTaskPiecesHandler } from '@core/task/get-task-pieces'
 import type { MediaMetaStore } from '@core/task/media-meta-store'
+import type { MediaTaskCoordinator } from '@core/task/media-task-coordinator'
 import { slimTasksForBroadcast } from '@core/task/slim-task-for-broadcast'
 import type { TaskManager } from '@core/task/task-manager'
 import type { TrackerManager } from '@core/tracker'
@@ -94,6 +96,7 @@ export interface QueryContext {
   trackerManager: TrackerManager
   engineAdapter: EngineAdapter
   mediaMetaStore: MediaMetaStore
+  mediaCoordinator: Pick<MediaTaskCoordinator, 'getTaskConnections'>
   motrixDatabase: MotrixDatabase
   geoipManager: GeoIPManager
   pluginRegistry: PluginRegistry
@@ -250,6 +253,12 @@ export function buildQueryHandlers(ctx: QueryContext): QueryHandlerMap {
     [Queries.GetTaskPieces]: createGetTaskPiecesHandler({
       engineAdapter,
       taskManager,
+    }),
+
+    [Queries.GetTaskConnections]: createGetTaskConnectionsHandler({
+      mediaCoordinator: ctx.mediaCoordinator,
+      taskManager,
+      engineAdapter,
     }),
 
     [Queries.GetTaskPeers]: createGetTaskPeersHandler({

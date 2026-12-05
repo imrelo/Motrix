@@ -3426,6 +3426,7 @@ async function initializeMainProcess(): Promise<void> {
     overlayDir,
   })
   const disposeQueryHandlers = registerQueryHandlers({
+    mediaCoordinator: transfers.coordinator,
     ytdlpInstaller: ytdlpInstallation.installer,
     detectYtdlp: () => {
       shellYtdlpResolver.invalidate()

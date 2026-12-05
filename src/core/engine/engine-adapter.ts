@@ -6,6 +6,7 @@ import type {
   LegacyCheckpointReconcile,
   LegacyCheckpointReconciliation,
 } from '@shared/schemas/legacy-checkpoint'
+import type { TaskServerConnection } from '@shared/schemas/task-connections'
 import type {
   EngineCapability,
   EngineFeatureReport,
@@ -313,6 +314,8 @@ export interface EngineAdapter {
    *   the renderer is expected to virtualize.
    */
   getTaskPeers(engineTaskId: string): Promise<TaskPeer[]>
+
+  getTaskServers?(engineTaskId: string): Promise<TaskServerConnection[]>
 
   getGlobalStats(): Promise<GlobalStats>
 

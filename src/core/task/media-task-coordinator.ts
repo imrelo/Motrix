@@ -23,6 +23,7 @@ import type { SegmentPlan } from '@core/media/segment-plan'
 import type { HlsRetrySource } from '@shared/schemas/hls-retry-source'
 import type { MediaPhase } from '@shared/schemas/media-progress'
 import { mediaSettingsSchema } from '@shared/schemas/media-settings'
+import type { TaskConnection } from '@shared/schemas/task-connections'
 import type { SourceMeta } from '@shared/types/task'
 import {
   type DownloadTask,
@@ -1137,6 +1138,19 @@ export class MediaTaskCoordinator {
     const state = this.running.get(taskId)
     if (!state) return []
     return state.downloaders.flatMap((d) => d.getActiveGids())
+  }
+
+  getTaskConnections(taskId: string): TaskConnection[] | null {
+    const state = this.running.get(taskId)
+    if (!state || state.cancelled) return null
+    return state.downloaders.flatMap((downloader, index) => {
+      const stream = index === 0 ? 'video' : 'audio'
+      return downloader.getConnections().map((connection) => ({
+        ...connection,
+        id: `${stream}:${connection.id}`,
+        stream,
+      }))
+    })
   }
 
   async pause(

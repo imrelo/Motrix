@@ -696,6 +696,49 @@
         "error": "Con errores"
       },
       "inspector": {
+        "connections": {
+          "server": {
+            "scope": "Server connections · Per-connection progress is unavailable.",
+            "summary": "Connected: {{total}}",
+            "endpoint": "Source",
+            "file": "File",
+            "connected": "Connected",
+            "unavailable": "This engine does not provide server connection details.",
+            "paused": "This download is paused. There are no active server connections.",
+            "finished": "This download has finished. There are no active server connections.",
+            "failed": "This download stopped with an error. There are no active server connections.",
+            "empty": "No server connections are currently available."
+          },
+          "scope": "Video and audio segments",
+          "summary": "Active: {{active}} · Completed: {{completed}} / {{total}}",
+          "init": "Init",
+          "part": "Part {{number}}",
+          "stream": {
+            "video": "Video",
+            "audio": "Audio"
+          },
+          "status": {
+            "queued": "Queued",
+            "downloading": "Downloading",
+            "retrying": "Retrying",
+            "paused": "Paused",
+            "completed": "Completed",
+            "error": "Error"
+          },
+          "col": {
+            "segment": "Segment",
+            "status": "Status",
+            "bytes": "Downloaded / Total",
+            "progress": "Progress",
+            "speed": "Speed",
+            "attempt": "Attempt"
+          },
+          "loading": "Loading connection data…",
+          "preparing": "Preparing segments…",
+          "empty": "No live segment data for this task.",
+          "loadFailed": "Could not refresh connections. Displayed values may be outdated.",
+          "retry": "Retry"
+        },
         "overview": {
           "transfer": "Transferencia",
           "progress": "Progreso",
@@ -897,6 +940,7 @@
           "longestEta": "Mayor tiempo restante"
         },
         "tab": {
+          "connections": "Connections",
           "overview": "Resumen",
           "files": "Archivos",
           "pieces": "Piezas",

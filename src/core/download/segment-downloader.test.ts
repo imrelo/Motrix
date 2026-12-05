@@ -341,6 +341,151 @@ describe('SegmentDownloader', () => {
     }
   })
 
+  it('exposes real segment snapshots without extra queries and reflects pause and resume', async () => {
+    const fake = makeFakeAria2()
+    const clock = makeManualScheduler()
+    const tellStatus = vi.spyOn(fake.aria2, 'tellStatus')
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      concurrency: 1,
+      pollScheduler: clock.scheduler,
+    })
+    const run = downloader.run(
+      makePlan({
+        init: { url: 'https://cdn/init?token=private' },
+        segments: [
+          { url: 'https://cdn/1', byteRange: { offset: 0, length: 200 } },
+        ],
+      }),
+      { Cookie: 'private' },
+      () => {}
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(downloader.getConnections()).toEqual([
+      {
+        id: '0',
+        index: 0,
+        kind: 'init',
+        status: 'downloading',
+        downloadedBytes: 0,
+        totalBytes: null,
+        downloadSpeed: null,
+        attempt: 1,
+      },
+      {
+        id: '1',
+        index: 1,
+        kind: 'segment',
+        status: 'queued',
+        downloadedBytes: 0,
+        totalBytes: 200,
+        downloadSpeed: null,
+        attempt: 0,
+      },
+    ])
+    expect(tellStatus).not.toHaveBeenCalled()
+
+    fake.setBytes('gid1', 25, 100, 0)
+    await clock.tick()
+    expect(downloader.getConnections()[0]).toMatchObject({
+      downloadedBytes: 25,
+      totalBytes: 100,
+      downloadSpeed: 0,
+    })
+    fake.setBytes('gid1', 50, 100, 64)
+    await clock.tick()
+    const snapshot = downloader.getConnections()
+    expect(snapshot[0].downloadSpeed).toBe(64)
+    snapshot[0].downloadedBytes = 999
+    expect(downloader.getConnections()[0].downloadedBytes).toBe(50)
+    expect(tellStatus).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(snapshot)).not.toContain('private')
+
+    await downloader.pause(async () => {})
+    await clock.tick()
+    expect(
+      downloader.getConnections().map((connection) => connection.status)
+    ).toEqual(['paused', 'paused'])
+    expect(downloader.getConnections()[0].downloadSpeed).toBe(0)
+    await downloader.resume(async () => {})
+    expect(downloader.getConnections()[0]).toMatchObject({
+      status: 'downloading',
+      downloadedBytes: 50,
+      downloadSpeed: null,
+      attempt: 1,
+    })
+    fake.fireComplete('gid1')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(downloader.getConnections()[0]).toMatchObject({
+      status: 'completed',
+      downloadedBytes: 100,
+      totalBytes: 100,
+      downloadSpeed: 0,
+    })
+    expect(downloader.getConnections()[1]).toMatchObject({
+      status: 'downloading',
+      attempt: 1,
+    })
+    fake.fireComplete('gid2')
+    await run
+  })
+
+  it('keeps segment identity across retries, resets stale rates and exposes exhausted failures', async () => {
+    const fake = makeFakeAria2()
+    const clock = makeManualScheduler()
+    const purge = Promise.withResolvers<void>()
+    vi.spyOn(fake.aria2, 'removeDownloadResult').mockImplementationOnce(
+      () => purge.promise
+    )
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: clock.scheduler,
+    })
+    const run = downloader
+      .run(makePlan({ segments: [{ url: 'https://cdn/1' }] }), {}, () => {})
+      .catch((error: Error) => error)
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.setBytes('gid1', 40, 100, 50)
+    await clock.tick()
+    fake.fireError('gid1')
+    expect(downloader.getConnections()[0]).toMatchObject({
+      id: '0',
+      status: 'retrying',
+      downloadedBytes: 0,
+      downloadSpeed: 0,
+      attempt: 1,
+    })
+    purge.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(downloader.getConnections()[0]).toMatchObject({
+      id: '0',
+      status: 'downloading',
+      downloadedBytes: 0,
+      downloadSpeed: null,
+      attempt: 2,
+    })
+    fake.setBytes('gid2', 10, 100, 12)
+    await clock.tick()
+    expect(downloader.getConnections()[0].downloadSpeed).toBe(12)
+    fake.fireError('gid2')
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.fireError('gid3')
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.fireError('gid4')
+    expect(await run).toBeInstanceOf(Error)
+    expect(downloader.getConnections()[0]).toMatchObject({
+      id: '0',
+      status: 'error',
+      downloadedBytes: 0,
+      downloadSpeed: 0,
+      attempt: 4,
+    })
+    await downloader.cancel()
+    expect(downloader.getConnections()).toEqual([])
+  })
+
   it('shares a task segment cap across video and audio without starving either track', async () => {
     const slots = new SegmentDownloadSlots(3)
     const video = makeFakeAria2()

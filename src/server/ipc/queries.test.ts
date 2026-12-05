@@ -9,6 +9,7 @@ import { FfmpegCapabilityHost } from '@core/plugin/capabilities/ffmpeg'
 import { MotrixDatabase } from '@core/session/motrix-database'
 import { ErrorCode } from '@shared/errors'
 import { Queries } from '@shared/protocol/queries'
+import { TaskKind, TaskStatus, TaskType } from '@shared/types/task'
 import { generalSettingsSnapshot } from '@test-utils/general-settings'
 import { makeDownloadTask } from '@test-utils/task'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -168,6 +169,74 @@ function makeCtx(over: Record<string, unknown> = {}) {
     ...over,
   }
 }
+
+describe('media connection queries', () => {
+  it('routes FTP server connections through the shared query and clears paused state', async () => {
+    const task = makeDownloadTask({ type: TaskType.Ftp })
+    const servers = [
+      {
+        id: 'file:1:0',
+        fileIndex: 1,
+        endpoint: 'ftp://files.example',
+        downloadSpeed: 128,
+      },
+    ]
+    const getTaskServers = vi.fn().mockResolvedValue(servers)
+    const getTaskConnections = vi.fn()
+    const handlers = buildServerQueryHandlers(
+      makeCtx({
+        taskManager: { getById: () => task },
+        engineAdapter: { getTaskServers },
+        mediaCoordinator: { getTaskConnections },
+      }) as unknown as ServerQueryContext
+    )
+    const query = handlers[Queries.GetTaskConnections]
+
+    await expect(query?.({ taskId: task.id })).resolves.toMatchObject({
+      taskId: task.id,
+      live: true,
+      servers,
+    })
+    expect(getTaskServers).toHaveBeenCalledWith(task.engineTaskId)
+    task.status = TaskStatus.Paused
+    await expect(query?.({ taskId: task.id })).resolves.toMatchObject({
+      live: false,
+      servers: [],
+    })
+    expect(getTaskServers).toHaveBeenCalledTimes(1)
+    expect(getTaskConnections).not.toHaveBeenCalled()
+  })
+
+  it('returns the same live segment snapshot on the server', async () => {
+    const connections = [
+      {
+        id: 'audio:0',
+        stream: 'audio',
+        index: 0,
+        kind: 'segment',
+        status: 'paused',
+        downloadedBytes: 512,
+        totalBytes: null,
+        downloadSpeed: 0,
+        attempt: 2,
+      },
+    ]
+    const getTaskConnections = vi.fn(() => connections)
+    const handlers = buildServerQueryHandlers(
+      makeCtx({
+        mediaCoordinator: { getTaskConnections },
+        taskManager: {
+          getById: () => makeDownloadTask({ kind: TaskKind.Hls }),
+        },
+      }) as unknown as ServerQueryContext
+    )
+
+    await expect(
+      handlers[Queries.GetTaskConnections]?.({ taskId: 'media-1' })
+    ).resolves.toEqual({ taskId: 'media-1', live: true, connections })
+    expect(getTaskConnections).toHaveBeenCalledWith('media-1')
+  })
+})
 
 describe('buildServerQueryHandlers — allowed save directories', () => {
   it('returns the Server update snapshot', async () => {

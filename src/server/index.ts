@@ -1684,6 +1684,7 @@ async function main() {
     ])
   }
   const queryHandlers = buildServerQueryHandlers({
+    mediaCoordinator: pageTransfers.coordinator,
     detectYtdlp: () => {
       pageResolver.invalidate()
       return pageResolver.location()

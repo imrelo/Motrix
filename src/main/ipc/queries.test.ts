@@ -13,7 +13,12 @@ import {
   EngineRecoveryRecommendation,
   EngineState,
 } from '@shared/types/engine'
-import { makeDefaultBtExtension, TaskType } from '@shared/types/task'
+import {
+  makeDefaultBtExtension,
+  TaskKind,
+  TaskStatus,
+  TaskType,
+} from '@shared/types/task'
 import { generalSettingsSnapshot } from '@test-utils/general-settings'
 import { makeDownloadTask } from '@test-utils/task'
 import { makeTaskInspectorActivitySnapshot } from '@test-utils/task-inspector-activity'
@@ -149,6 +154,68 @@ function serializeCommandGraphRecords(): string {
 }
 
 describe('buildQueryHandlers', () => {
+  it('routes direct download connections to the engine and clears them while paused', async () => {
+    const task = makeDownloadTask({ type: TaskType.Http })
+    const servers = [
+      {
+        id: 'file:1:0',
+        fileIndex: 1,
+        endpoint: 'https://cdn.example',
+        downloadSpeed: 0,
+      },
+    ]
+    const getTaskServers = vi.fn().mockResolvedValue(servers)
+    const getTaskConnections = vi.fn()
+    const handlers = buildQueryHandlers({
+      taskManager: { getById: () => task },
+      engineAdapter: { getTaskServers },
+      mediaCoordinator: { getTaskConnections },
+    } as unknown as QueryContext)
+    const query = handlers[Queries.GetTaskConnections]
+
+    await expect(query?.({ taskId: task.id })).resolves.toMatchObject({
+      taskId: task.id,
+      live: true,
+      servers,
+    })
+    expect(getTaskServers).toHaveBeenCalledWith(task.engineTaskId)
+    task.status = TaskStatus.Paused
+    await expect(query?.({ taskId: task.id })).resolves.toMatchObject({
+      live: false,
+      servers: [],
+    })
+    expect(getTaskServers).toHaveBeenCalledTimes(1)
+    expect(getTaskConnections).not.toHaveBeenCalled()
+  })
+
+  it('returns live media connections through the desktop query contract', async () => {
+    const connections = [
+      {
+        id: 'video:0',
+        stream: 'video',
+        index: 0,
+        kind: 'segment',
+        status: 'downloading',
+        downloadedBytes: 512,
+        totalBytes: 1024,
+        downloadSpeed: 128,
+        attempt: 1,
+      },
+    ]
+    const getTaskConnections = vi.fn(() => connections)
+    const handlers = buildQueryHandlers({
+      mediaCoordinator: { getTaskConnections },
+      taskManager: {
+        getById: () => makeDownloadTask({ kind: TaskKind.Hls }),
+      },
+    } as unknown as QueryContext)
+
+    await expect(
+      handlers[Queries.GetTaskConnections]?.({ taskId: 'media-1' })
+    ).resolves.toEqual({ taskId: 'media-1', live: true, connections })
+    expect(getTaskConnections).toHaveBeenCalledWith('media-1')
+  })
+
   it('returns FFmpeg installation state without accepting renderer paths', async () => {
     const handlers = buildQueryHandlers({
       userDataDir: '/fixture',

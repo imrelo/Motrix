@@ -395,6 +395,117 @@ describe('TaskInspectorDrawer', () => {
     expect(screen.queryByRole('tab', { name: /pieces/i })).toBeNull()
   })
 
+  it.each([
+    [TaskKind.Hls, true],
+    [TaskKind.Mux, true],
+    [TaskKind.Direct, true],
+    [TaskKind.Bt, false],
+  ] as const)('shows Connections for task kind %s', (kind, visible) => {
+    const selection = createSelectionStore<DownloadTask>((task) => task.id)
+    const tasks = [
+      fake({ kind, type: kind === TaskKind.Bt ? TaskType.Bt : TaskType.Http }),
+    ]
+    selection.getState().setItems(tasks)
+    selection.getState().select('a')
+    render(<TestHarness selection={selection} tasks={tasks} />)
+    expect(screen.queryByRole('tab', { name: 'Connections' }) !== null).toBe(
+      visible
+    )
+  })
+
+  it.each([TaskType.Http, TaskType.Ftp, TaskType.Metalink])(
+    'offers Connections for protocol %s',
+    (type) => {
+      const selection = createSelectionStore<DownloadTask>((task) => task.id)
+      const tasks = [fake({ type })]
+      selection.getState().setItems(tasks)
+      selection.getState().select('a')
+      render(<TestHarness selection={selection} tasks={tasks} />)
+      expect(
+        screen.getByRole('tab', { name: 'Connections' })
+      ).toBeInTheDocument()
+    }
+  )
+
+  it.each([TaskType.Bt, TaskType.Magnet])(
+    'keeps Peers without duplicating Connections for %s',
+    (type) => {
+      useDownloadsView.setState({ inspectorTab: 'connections' })
+      const selection = createSelectionStore<DownloadTask>((task) => task.id)
+      const tasks = [fake({ type, kind: TaskKind.Bt })]
+      selection.getState().setItems(tasks)
+      selection.getState().select('a')
+      render(<TestHarness selection={selection} tasks={tasks} />)
+      expect(screen.queryByRole('tab', { name: 'Connections' })).toBeNull()
+      expect(screen.getByRole('tab', { name: 'Peers' })).toBeInTheDocument()
+      expect(screen.getByRole('tab', { name: 'Overview' })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+      expect(screen.queryByTestId('task-connections')).toBeNull()
+    }
+  )
+
+  it('mounts Connections only in the open tab and switches between media and direct tasks', async () => {
+    const invoke = vi
+      .spyOn(transport, 'invoke')
+      .mockImplementation(async (channel, params) =>
+        channel === Queries.GetTaskConnections
+          ? {
+              taskId: (params as { taskId: string }).taskId,
+              live: false,
+              connections: [],
+            }
+          : []
+      )
+    try {
+      const user = userEvent.setup()
+      const selection = createSelectionStore<DownloadTask>((task) => task.id)
+      const tasks = [
+        fake({ id: 'a', kind: TaskKind.Hls }),
+        fake({ id: 'b', kind: TaskKind.Direct }),
+      ]
+      selection.getState().setItems(tasks)
+      selection.getState().select('a')
+      render(<TestHarness selection={selection} tasks={tasks} />)
+      expect(screen.queryByTestId('task-connections')).toBeNull()
+      expect(
+        invoke.mock.calls.some(
+          ([channel]) => channel === Queries.GetTaskConnections
+        )
+      ).toBe(false)
+      await user.click(screen.getByRole('tab', { name: 'Connections' }))
+      await waitFor(() =>
+        expect(screen.getByTestId('task-connections')).toBeInTheDocument()
+      )
+      expect(invoke).toHaveBeenCalledWith(Queries.GetTaskConnections, {
+        taskId: 'a',
+      })
+      await user.click(screen.getByRole('tab', { name: 'Overview' }))
+      expect(screen.queryByTestId('task-connections')).toBeNull()
+      await user.click(screen.getByRole('tab', { name: 'Connections' }))
+      act(() => selection.getState().select('b'))
+      expect(screen.getByRole('tab', { name: 'Connections' })).toHaveAttribute(
+        'aria-selected',
+        'true'
+      )
+      expect(
+        screen.getByText(
+          'Server connections · Per-connection progress is unavailable.'
+        )
+      ).toBeInTheDocument()
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith(Queries.GetTaskConnections, {
+          taskId: 'b',
+        })
+      )
+      await user.click(screen.getByRole('tab', { name: 'Overview' }))
+      expect(screen.queryByTestId('task-connections')).toBeNull()
+    } finally {
+      invoke.mockRestore()
+    }
+  })
+
   it('reuses one keyed Activity cache across tab remounts', async () => {
     const user = userEvent.setup()
     const selection = createSelectionStore<DownloadTask>((t) => t.id)

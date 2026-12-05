@@ -60,6 +60,7 @@ function makeDownloaderFake(opts?: {
   fileReports?: SegmentFileProgress[]
   /** Active segment gids this stream reports (Bug B). */
   activeGids?: string[]
+  connections?: ReturnType<SegmentDownloader['getConnections']>
   error?: Error
 }) {
   const cancelFn = vi.fn(async () => {})
@@ -114,6 +115,7 @@ function makeDownloaderFake(opts?: {
     }),
     getActiveGids: () => opts?.activeGids ?? [],
     getActiveGidCount: () => (opts?.activeGids ?? []).length,
+    getConnections: () => opts?.connections ?? [],
     _rejectRun: () =>
       rejectRun?.call(null, new Error('SegmentDownloader: cancelled')),
   }
@@ -361,6 +363,66 @@ describe('MediaTaskCoordinator.start', () => {
     await expect(coordinator.retry('stable-task-id')).rejects.toThrow('expired')
     expect(makeDownloader).toHaveBeenCalledOnce()
     expect(deps.mediaMetaStore.reset).not.toHaveBeenCalled()
+  })
+
+  it('combines live video and audio segments with distinct stable identities and drops finished runtime state', async () => {
+    const videoConnections: ReturnType<SegmentDownloader['getConnections']> = [
+      {
+        id: '0',
+        index: 0,
+        kind: 'segment',
+        status: 'downloading',
+        downloadedBytes: 25,
+        totalBytes: 100,
+        downloadSpeed: 50,
+        attempt: 1,
+      },
+    ]
+    const audioConnections: ReturnType<SegmentDownloader['getConnections']> = [
+      {
+        ...videoConnections[0],
+        status: 'queued',
+        downloadedBytes: 0,
+        totalBytes: null,
+        downloadSpeed: null,
+        attempt: 0,
+      },
+    ]
+    const { deps } = makeDeps({
+      makeDownloader: (dir) =>
+        makeDownloaderFake({
+          hang: true,
+          connections: dir.endsWith('audio')
+            ? audioConnections
+            : videoConnections,
+        }) as unknown as SegmentDownloader,
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    expect(coordinator.getTaskConnections('missing')).toBeNull()
+    const { taskId } = await coordinator.submit({
+      ...baseJob(),
+      kind: 'mux',
+      audio: videoOnlyPlan(),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    const snapshot = coordinator.getTaskConnections(taskId)
+    expect(snapshot).toEqual([
+      { ...videoConnections[0], id: 'video:0', stream: 'video' },
+      { ...audioConnections[0], id: 'audio:0', stream: 'audio' },
+    ])
+    videoConnections[0].status = 'retrying'
+    videoConnections[0].downloadedBytes = 0
+    videoConnections[0].downloadSpeed = 0
+    expect(coordinator.getTaskConnections(taskId)?.[0]).toMatchObject({
+      id: 'video:0',
+      status: 'retrying',
+      downloadedBytes: 0,
+      downloadSpeed: 0,
+    })
+    expect(snapshot?.[0].status).toBe('downloading')
+    await coordinator.cancel(taskId)
+    await coordinator.stopAndDrain()
+    expect(coordinator.getTaskConnections(taskId)).toBeNull()
   })
 
   it('shares the saved HLS cap across tracks and reads the current value again on resume', async () => {

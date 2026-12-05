@@ -775,6 +775,26 @@ describe('Aria2RpcClient', () => {
       expect(fakeProtocol.calls[0].method).toBe('aria2.getFiles')
     })
 
+    it('getServers sends GID with the RPC secret and preserves the server response', async () => {
+      const response = [
+        {
+          index: '1',
+          servers: [
+            {
+              uri: 'https://example.org/file',
+              currentUri: 'https://cdn.example.org/file',
+              downloadSpeed: '0',
+            },
+          ],
+        },
+      ]
+      fakeProtocol.nextResult = response
+      await expect(client.getServers('gid1')).resolves.toEqual(response)
+      expect(fakeProtocol.calls).toEqual([
+        { method: 'aria2.getServers', params: ['token:my-secret', 'gid1'] },
+      ])
+    })
+
     it('getUris sends GID', async () => {
       fakeProtocol.nextResult = []
       await client.getUris('gid1')
