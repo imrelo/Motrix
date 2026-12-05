@@ -30,6 +30,39 @@ import {
 } from './task-actions'
 
 describe('parameterized HTTP retry', () => {
+  it('offers HLS Retry only with an admitted retained input or a valid durable source recipe', () => {
+    const task = makeDownloadTask({
+      kind: TaskKind.Hls,
+      status: TaskStatus.Error,
+      engineTaskId: '',
+      instances: [],
+    })
+    expect(getTaskRetryKind(task)).toBeNull()
+    task.hlsRetryAvailable = true
+    expect(getTaskRetryKind(task)).toBe('hls-retry')
+    task.status = TaskStatus.Removed
+    expect(getTaskRetryKind(task)).toBeNull()
+    task.status = TaskStatus.Error
+    task.hlsRetryAvailable = false
+    const instance = makeDownloadTask().instances[0]
+    task.instances = [
+      {
+        ...instance,
+        phase: TaskInstancePhase.HlsSegment,
+        payload: {
+          hlsRetrySource: { version: 1, url: 'https://example.test/watch/1' },
+        },
+      },
+    ]
+    expect(getTaskRetryKind(task)).toBe('hls-retry')
+    task.instances[0].payload.hlsRetrySource = {
+      version: 1,
+      url: 'https://example.test/video?token=private',
+    }
+    expect(getTaskRetryKind(task)).toBeNull()
+    task.transitionPhase = TransitionPhase.Renaming
+    expect(getTaskRetryKind(task)).toBe('finalize-recovery')
+  })
   it('offers a form without admitting credential-free replay', () => {
     const task = makeDownloadTask({
       status: TaskStatus.Error,

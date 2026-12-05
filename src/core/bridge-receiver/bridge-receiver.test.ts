@@ -128,6 +128,7 @@ describe('BridgeReceiver', () => {
         qualityLabel === 'page-auto' ? { pageIntent: true } : undefined
       )
       expect(dispatch.mock.calls[0][0]).toMatchObject({
+        retrySource: { version: 1, url: 'https://page.example/episode' },
         finalName: 'Episode.mp4',
         sourceMeta: { extensionId, pageUrl: 'https://page.example/episode' },
         resolved,

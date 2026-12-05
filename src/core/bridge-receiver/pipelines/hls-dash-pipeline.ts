@@ -10,12 +10,14 @@ import type {
   MediaJob,
   MediaTaskCoordinator,
 } from '@core/task/media-task-coordinator'
+import type { HlsRetrySource } from '@shared/schemas/hls-retry-source'
 import type { SourceMeta } from '@shared/types/task'
 import { BridgeReceiverError } from '../errors'
 import type { AdaptedDash, AdaptedHls } from '../submit-download-adapter'
 import { ensureMediaExtension } from './media-final-name'
 
 export interface AdaptedResolvedHls {
+  retrySource?: HlsRetrySource
   createdAt?: number
   taskId: string
   saveDir: string
@@ -30,7 +32,8 @@ export interface HlsDashPipelineDeps {
     url: string,
     opts: { headers?: Record<string, string> }
   ) => Promise<string>
-  coordinator: Pick<MediaTaskCoordinator, 'submit'>
+  coordinator: Pick<MediaTaskCoordinator, 'submit'> &
+    Partial<Pick<MediaTaskCoordinator, 'retry'>>
   /** Reject before fetching manifests or creating a task if FFmpeg is absent. */
   assertFfmpegAvailable?: () => Promise<void>
 }
@@ -55,7 +58,8 @@ export class HlsDashPipeline {
   constructor(private readonly deps: HlsDashPipelineDeps) {}
 
   async dispatchResolved(
-    adapted: AdaptedResolvedHls
+    adapted: AdaptedResolvedHls,
+    retry = false
   ): Promise<{ taskId: string }> {
     await this.deps.assertFfmpegAvailable?.()
     const { resolved } = adapted
@@ -126,7 +130,8 @@ export class HlsDashPipeline {
             ]
           : []),
       ]
-      return await this.deps.coordinator.submit({
+      const job: MediaJob = {
+        retrySource: adapted.retrySource,
         taskId: adapted.taskId,
         ...(adapted.createdAt !== undefined
           ? { createdAt: adapted.createdAt }
@@ -148,12 +153,22 @@ export class HlsDashPipeline {
           true
         ),
         sourceMeta: adapted.sourceMeta,
-      })
+      }
+      if (retry) {
+        if (!this.deps.coordinator.retry)
+          throw new Error('HLS retry unavailable')
+        return await this.deps.coordinator.retry(adapted.taskId, job)
+      }
+      return await this.deps.coordinator.submit(job)
     } catch (error) {
       if (error instanceof MediaParseError)
         throw new BridgeReceiverError(error.code, error.message)
       throw error
     }
+  }
+
+  retryResolved(adapted: AdaptedResolvedHls): Promise<{ taskId: string }> {
+    return this.dispatchResolved(adapted, true)
   }
 
   async dispatch(

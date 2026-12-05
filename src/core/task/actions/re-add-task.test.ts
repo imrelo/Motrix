@@ -128,6 +128,32 @@ function makeDeps(task: DownloadTask | undefined) {
 }
 
 describe('reAddTask (BT path)', () => {
+  it('dispatches HLS Retry through its coordinator after authorization without a direct engine add', async () => {
+    const task = makeDownloadTask({
+      id: 'hls',
+      kind: TaskKind.Hls,
+      status: TaskStatus.Error,
+      engineTaskId: '',
+    })
+    const deps = makeDeps(task)
+    const retryMedia = vi.fn(async () => {})
+    const authorizeTaskWrite = vi.fn(async () => {})
+    await reAddTask(task.id, { ...deps, retryMedia, authorizeTaskWrite })
+    expect(authorizeTaskWrite).toHaveBeenCalledWith(task)
+    expect(retryMedia).toHaveBeenCalledWith(task.id)
+    expect(deps.adapter.createDownload).not.toHaveBeenCalled()
+    expect(deps.adapter.forceRemoveTask).not.toHaveBeenCalled()
+    await expect(
+      reAddTask(task.id, {
+        ...deps,
+        retryMedia,
+        authorizeTaskWrite: async () => {
+          throw new Error('revoked')
+        },
+      })
+    ).rejects.toThrow('revoked')
+    expect(retryMedia).toHaveBeenCalledOnce()
+  })
   it('checks host authorization before retry or reseeding touches the engine', async () => {
     const task = makeBtTask()
     const deps = makeDeps(task)

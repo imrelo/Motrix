@@ -26,6 +26,7 @@ import {
 import { classifyMediaUrl, isYouTubeUrl } from '@shared/lib/media-url'
 import { clientKey } from '@shared/protocol/bridge'
 import { Events } from '@shared/protocol/events'
+import { parseHlsRetrySource } from '@shared/schemas/hls-retry-source'
 import type { DownloadTask } from '@shared/types/task'
 import type { TaskActivityRecorder } from '@shared/types/task-activity'
 import type { BridgeErrorCode } from './errors'
@@ -618,7 +619,19 @@ export class BridgeReceiver {
           ensureMediaExtension(titleBase, resolved.container)
         )
       : adapted.finalName
+    const retryHeight =
+      adapted.kind === 'direct'
+        ? parseQualityHint(adapted.sourceMeta.qualityLabel)?.height
+        : undefined
     return this.hlsDash.dispatchResolved({
+      retrySource:
+        parseHlsRetrySource({
+          version: 1,
+          url:
+            adapted.kind === 'hls' ? adapted.manifestUrl : adapted.primaryUrl,
+          ...(adapted.kind === 'hls' ? { sourceKind: 'hls' } : {}),
+          ...(retryHeight ? { exactHeight: retryHeight } : {}),
+        }) ?? undefined,
       taskId: adapted.taskId,
       saveDir: adapted.saveDir,
       finalName,

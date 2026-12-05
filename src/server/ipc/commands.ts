@@ -72,6 +72,7 @@ import type { FileCleanupService } from '@core/task/file-cleanup-service'
 import type { FinalNamePicker } from '@core/task/final-name-picker'
 import type { MediaMetaStore } from '@core/task/media-meta-store'
 import type { OccurrenceDispatcher } from '@core/task/occurrences/occurrence-dispatcher'
+import { retryHlsTask } from '@core/task/retry-hls-task'
 import { createSetSelectedFilesHandler } from '@core/task/set-selected-files'
 import {
   admitTaskCreateRequest,
@@ -400,6 +401,16 @@ export function buildServerCommandHandlers(
     publishTaskUpdateNow,
   }
   const reAddDeps = {
+    retryMedia: async (taskId: string) => {
+      if (!ctx.pageTransfers)
+        throw new AppError(ErrorCode.TaskNotRetryable, 'HLS retry unavailable')
+      await retryHlsTask(taskId, {
+        taskManager,
+        coordinator: ctx.pageTransfers.coordinator,
+        pipeline: ctx.pageTransfers.hls,
+        resolveMedia: createDeps.resolveMedia,
+      })
+    },
     authorizeTaskWrite: ctx.authorizeTaskWrite,
     authorizeTaskRemoval: ctx.authorizeTaskRemoval,
     recoverFinalization: ctx.recoverFinalization,

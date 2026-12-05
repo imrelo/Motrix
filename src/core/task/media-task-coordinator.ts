@@ -16,9 +16,11 @@ import { pathExists } from '@core/fs/path-exists'
 import { newTaskId } from '@core/lib/ids'
 import { getLogger } from '@core/logger'
 import type { MediaRequestPolicy } from '@core/media/media-request-policy'
+import { admitMediaRequest } from '@core/media/media-request-policy'
 import type { assembleSegments } from '@core/media/segment-assembler'
 import type { SegmentDecryptor } from '@core/media/segment-decryptor'
 import type { SegmentPlan } from '@core/media/segment-plan'
+import type { HlsRetrySource } from '@shared/schemas/hls-retry-source'
 import type { MediaPhase } from '@shared/schemas/media-progress'
 import { mediaSettingsSchema } from '@shared/schemas/media-settings'
 import type { SourceMeta } from '@shared/types/task'
@@ -62,6 +64,7 @@ const log = getLogger('media-coordinator')
 // ---------------------------------------------------------------------------
 
 export interface MediaJob {
+  retrySource?: HlsRetrySource
   createdAt?: number
   taskProxy?: string
   receipt?: CreateRequestReceipt
@@ -185,6 +188,9 @@ interface RunState {
 const EMIT_THROTTLE_MS = 250
 
 export class MediaTaskCoordinator {
+  private readonly failedJobs = new Map<string, MediaJob>()
+  private readonly retrying = new Map<string, Promise<{ taskId: string }>>()
+  private readonly unsettledTasks = new Set<string>()
   private readonly running = new Map<string, RunState>()
   private readonly backgroundRuns = new Set<Promise<unknown>>()
   private readonly now: () => number
@@ -203,12 +209,16 @@ export class MediaTaskCoordinator {
    * has been installed. Transport/request lifetimes must use this method so an
    * hours-long download is never part of an IPC/MDXP shutdown drain.
    */
-  async submit(job: MediaJob): Promise<{ taskId: string }> {
+  async submit(
+    job: MediaJob,
+    retryTask?: DownloadTask
+  ): Promise<{ taskId: string }> {
     if (!this.acceptingSubmissions) {
       throw new Error('MediaTaskCoordinator is stopped')
     }
 
     const taskId = job.taskId ?? this.deps.mintTaskId?.() ?? newTaskId()
+    this.unsettledTasks.add(taskId)
     let accepted = false
     let resolveAccepted!: () => void
     let rejectAccepted!: (error: unknown) => void
@@ -216,10 +226,15 @@ export class MediaTaskCoordinator {
       resolveAccepted = resolve
       rejectAccepted = reject
     })
-    const run = this.run(job, taskId, () => {
-      accepted = true
-      resolveAccepted()
-    })
+    const run = this.run(
+      job,
+      taskId,
+      () => {
+        accepted = true
+        resolveAccepted()
+      },
+      retryTask
+    )
     this.backgroundRuns.add(run)
     void run
       .catch((err) => {
@@ -237,6 +252,7 @@ export class MediaTaskCoordinator {
       })
       .finally(() => {
         this.backgroundRuns.delete(run)
+        this.unsettledTasks.delete(taskId)
       })
 
     await acceptedPromise
@@ -249,13 +265,80 @@ export class MediaTaskCoordinator {
    */
   async start(job: MediaJob): Promise<{ taskId: string }> {
     const taskId = job.taskId ?? this.deps.mintTaskId?.() ?? newTaskId()
-    return this.run(job, taskId)
+    this.unsettledTasks.add(taskId)
+    try {
+      return await this.run(job, taskId)
+    } finally {
+      this.unsettledTasks.delete(taskId)
+    }
+  }
+
+  canRetry(taskId: string): boolean {
+    const task = this.deps.taskManager.getById(taskId)
+    return (
+      this.acceptingSubmissions &&
+      task?.kind === TaskKind.Hls &&
+      task.status === TaskStatus.Error &&
+      task.transitionPhase === TransitionPhase.Idle &&
+      !this.running.has(taskId) &&
+      !this.unsettledTasks.has(taskId) &&
+      this.failedJobs.has(taskId)
+    )
+  }
+
+  retry(taskId: string, refreshedJob?: MediaJob): Promise<{ taskId: string }> {
+    const pending = this.retrying.get(taskId)
+    if (pending) return pending
+    const retry = async () => {
+      const task = this.deps.taskManager.getById(taskId)
+      const job = refreshedJob ?? this.failedJobs.get(taskId)
+      if (
+        !this.acceptingSubmissions ||
+        !task ||
+        task.kind !== TaskKind.Hls ||
+        task.status !== TaskStatus.Error ||
+        task.transitionPhase !== TransitionPhase.Idle ||
+        this.running.has(taskId) ||
+        this.unsettledTasks.has(taskId) ||
+        !job
+      )
+        throw new Error('HLS retry input unavailable')
+      if (job.requestPolicy)
+        for (const plan of [job.video, job.audio]) {
+          if (!plan) continue
+          for (const part of plan.init
+            ? [plan.init, ...plan.segments]
+            : plan.segments) {
+            admitMediaRequest(part.url, job.requestPolicy)
+            if (part.key) admitMediaRequest(part.key.uri, job.requestPolicy)
+          }
+        }
+      return this.submit(
+        {
+          ...job,
+          taskId,
+          createdAt: task.createdAt,
+          saveDir: task.saveDir,
+          finalName: task.finalName,
+          sourceMeta: task.sourceMeta,
+        },
+        task
+      )
+    }
+    const operation = (
+      this.deps.runTaskMutation
+        ? this.deps.runTaskMutation([taskId], retry)
+        : retry()
+    ).finally(() => this.retrying.delete(taskId))
+    this.retrying.set(taskId, operation)
+    return operation
   }
 
   private async run(
     job: MediaJob,
     taskId: string,
-    onAccepted?: () => void
+    onAccepted?: () => void,
+    retryTask?: DownloadTask
   ): Promise<{ taskId: string }> {
     const admitPlan = (plan: SegmentPlan): SegmentPlan => {
       const admitPart = <T extends { url: string; key?: { uri: string } }>(
@@ -310,8 +393,18 @@ export class MediaTaskCoordinator {
     let finalName = job.finalName
     let finalPath = path.join(job.saveDir, finalName)
     let diskPath = toTempPath(finalPath)
+    if (retryTask) {
+      finalName = retryTask.finalName
+      finalPath = retryTask.finalPath
+      diskPath = retryTask.diskPath
+      if (diskPath !== toTempPath(finalPath) || (await pathExists(finalPath)))
+        throw new Error('HLS retry output is unavailable')
+      if (!(await pathExists(diskPath)))
+        await fs.promises.writeFile(diskPath, '', { flag: 'wx' })
+    }
     const MAX_RESERVE_ATTEMPTS = 10
     for (let attempt = 0; ; attempt++) {
+      if (retryTask) break
       let claimed = false
       try {
         await fs.promises.writeFile(diskPath, '', { flag: 'wx' })
@@ -383,12 +476,23 @@ export class MediaTaskCoordinator {
 
     let mediaMetaPath: string
     try {
-      mediaMetaPath = await this.deps.mediaMetaStore.persist(taskId, job)
+      mediaMetaPath =
+        retryTask && this.deps.mediaMetaStore.reset
+          ? await this.deps.mediaMetaStore.reset(taskId, job)
+          : await this.deps.mediaMetaStore.persist(taskId, job)
     } catch (error) {
-      await fs.promises.unlink(diskPath).catch(() => {})
+      if (!retryTask) await fs.promises.unlink(diskPath).catch(() => {})
       throw error
     }
     instances[0].payload.mediaMetaPath = mediaMetaPath
+    if (retryTask)
+      instances[0].payload = {
+        ...retryTask.instances.find(
+          (instance) => instance.phase === TaskInstancePhase.HlsSegment
+        )?.payload,
+        ...instances[0].payload,
+      }
+    if (job.retrySource) instances[0].payload.hlsRetrySource = job.retrySource
 
     const task = this.makeTask(
       taskId,
@@ -399,6 +503,15 @@ export class MediaTaskCoordinator {
       instances,
       now
     )
+    if (retryTask)
+      Object.assign(task, {
+        createdAt: retryTask.createdAt,
+        source: retryTask.source,
+        priority: retryTask.priority,
+        category: retryTask.category,
+        dlLimit: retryTask.dlLimit,
+        ulLimit: retryTask.ulLimit,
+      })
     const initialVideoBytes = declaredSize(job.video)
     const initialAudioBytes = job.audio ? declaredSize(job.audio) : 0
     setMediaProgress(task, {
@@ -427,12 +540,18 @@ export class MediaTaskCoordinator {
       if (job.audio) {
         await fs.promises.mkdir(path.join(tmpDir, 'audio'), { recursive: true })
       }
-      if (this.deps.parentTaskCreated) {
+      if (retryTask) {
+        if (this.deps.taskManager.getById(taskId) !== retryTask)
+          throw new Error('HLS retry task changed')
+        await this.deps.persist(task)
+      } else if (this.deps.parentTaskCreated) {
         await this.deps.parentTaskCreated(task, () => this.deps.persist(task))
       }
     } catch (error) {
-      await this.deps.mediaMetaStore.remove(mediaMetaPath).catch(() => {})
-      await fs.promises.unlink(diskPath).catch(() => {})
+      if (!retryTask) {
+        await this.deps.mediaMetaStore.remove(mediaMetaPath).catch(() => {})
+        await fs.promises.unlink(diskPath).catch(() => {})
+      }
       if (tmpDir) await cleanDir(tmpDir).catch(() => {})
       throw error
     }
@@ -450,11 +569,13 @@ export class MediaTaskCoordinator {
       cancelled: false,
     }
     this.running.set(taskId, state)
-    this.deps.taskManager.add(task)
-    this.deps.activityRecorder.recordSubmitted({
-      taskId: task.id,
-      occurredAt: task.createdAt,
-    })
+    if (retryTask) this.deps.taskManager.set(taskId, task)
+    else this.deps.taskManager.add(task)
+    if (!retryTask)
+      this.deps.activityRecorder.recordSubmitted({
+        taskId: task.id,
+        occurredAt: task.createdAt,
+      })
     this.emitUpdate(true)
     onAccepted?.()
 
@@ -933,6 +1054,16 @@ export class MediaTaskCoordinator {
         await cleanDir(tmpDir).catch(() => {})
       }
       this.running.delete(taskId)
+      const current = this.deps.taskManager.getById(taskId)
+      if (
+        current?.status === TaskStatus.Error &&
+        current.kind === TaskKind.Hls &&
+        !state.cancelled
+      ) {
+        this.failedJobs.set(taskId, job)
+        current.hlsRetryAvailable = true
+        this.emitUpdate(true)
+      } else this.failedJobs.delete(taskId)
     }
 
     return { taskId }
@@ -951,6 +1082,7 @@ export class MediaTaskCoordinator {
   stopAndDrain(): Promise<void> {
     if (this.drainPromise) return this.drainPromise
     this.acceptingSubmissions = false
+    this.failedJobs.clear()
     this.drainPromise = this.cancelAndDrain()
     return this.drainPromise
   }
@@ -965,6 +1097,7 @@ export class MediaTaskCoordinator {
   }
 
   async cancel(taskId: string): Promise<void> {
+    this.failedJobs.delete(taskId)
     const state = this.running.get(taskId)
     if (!state) return
     state.cancelled = true

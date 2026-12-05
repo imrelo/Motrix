@@ -279,6 +279,90 @@ describe('MediaTaskCoordinator.start', () => {
     vi.restoreAllMocks()
   })
 
+  it('retries a failed HLS task with the same identity and output reservation', async () => {
+    const first = makeDownloaderFake({
+      error: new Error('segment unavailable'),
+    })
+    const second = makeDownloaderFake()
+    const makeDownloader = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second)
+    const { deps, taskManager } = makeDeps({ makeDownloader })
+    const coordinator = new MediaTaskCoordinator(deps)
+    await expect(
+      coordinator.start({
+        ...baseJob(),
+        kind: 'hls',
+        saveDir: path.resolve('retry-save'),
+      })
+    ).rejects.toThrow('segment unavailable')
+    const failed = structuredClone(taskManager.getById('stable-task-id')!)
+    expect(failed.status).toBe(TaskStatus.Error)
+    expect(coordinator.canRetry(failed.id)).toBe(true)
+    const retry = coordinator.retry(failed.id)
+    expect(coordinator.retry(failed.id)).toBe(retry)
+    await expect(retry).resolves.toEqual({ taskId: failed.id })
+    await vi.waitFor(() =>
+      expect(taskManager.getById(failed.id)?.status).toBe(TaskStatus.Completed)
+    )
+    await coordinator.stopAndDrain()
+    const task = taskManager.getById(failed.id)!
+    expect(taskManager.getAll()).toHaveLength(1)
+    expect(task).toMatchObject({
+      id: failed.id,
+      createdAt: failed.createdAt,
+      finalName: failed.finalName,
+      finalPath: failed.finalPath,
+      status: TaskStatus.Completed,
+    })
+    expect(deps.pickName).not.toHaveBeenCalled()
+    expect(deps.mediaMetaStore.reset).toHaveBeenCalledOnce()
+  })
+
+  it('does not offer HLS Retry after cancellation, removal or missing context', async () => {
+    const { deps, taskManager } = makeDeps({
+      makeDownloader: () =>
+        makeDownloaderFake({
+          error: new Error('offline'),
+        }) as unknown as SegmentDownloader,
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    await expect(
+      coordinator.start({ ...baseJob(), kind: 'hls' })
+    ).rejects.toThrow('offline')
+    const task = taskManager.getById('stable-task-id')!
+    task.status = TaskStatus.Removed
+    expect(coordinator.canRetry(task.id)).toBe(false)
+    await expect(coordinator.retry(task.id)).rejects.toThrow('unavailable')
+    await expect(coordinator.retry('missing')).rejects.toThrow('unavailable')
+  })
+
+  it('rejects an expired retained HLS input without starting another transfer', async () => {
+    const makeDownloader = vi.fn(
+      () =>
+        makeDownloaderFake({
+          error: new Error('offline'),
+        }) as unknown as SegmentDownloader
+    )
+    const { deps } = makeDeps({ makeDownloader })
+    const coordinator = new MediaTaskCoordinator(deps)
+    await expect(
+      coordinator.start({
+        ...baseJob(),
+        kind: 'hls',
+        requestPolicy: {
+          hostPermissions: ['https://cdn/*'],
+          expiresAt: Date.now() + 60000,
+        },
+      })
+    ).rejects.toThrow('offline')
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120000)
+    await expect(coordinator.retry('stable-task-id')).rejects.toThrow('expired')
+    expect(makeDownloader).toHaveBeenCalledOnce()
+    expect(deps.mediaMetaStore.reset).not.toHaveBeenCalled()
+  })
+
   it('shares the saved HLS cap across tracks and reads the current value again on resume', async () => {
     let limit = 7
     const pools: Array<SegmentDownloadSlots | undefined> = []

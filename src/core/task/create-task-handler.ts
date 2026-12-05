@@ -43,6 +43,7 @@ import type {
   TaskCreateSuccessResult,
 } from '@shared/schemas/add-task'
 import { taskCreateRequestSchema } from '@shared/schemas/add-task'
+import { parseHlsRetrySource } from '@shared/schemas/hls-retry-source'
 import { mediaSelectionPhase } from '@shared/types/media-selection-task'
 import type { BeforeCreateHttpContextDTO } from '@shared/types/plugin-hooks'
 import type {
@@ -936,6 +937,13 @@ async function handleCreateTaskUnderAdmission(
           assertAppliedProxyCurrent?.()
           deps.assertEngineReady?.()
           const result = await deps.dispatchHls({
+            retrySource:
+              parseHlsRetrySource({
+                version: 1,
+                url: uri,
+                exactHeight: req.mediaHeight,
+                sourceId: req.mediaSourceId,
+              }) ?? undefined,
             taskId,
             ...(waiting ? { createdAt: waiting.createdAt } : {}),
             saveDir: effectiveSaveDir,

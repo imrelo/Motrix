@@ -8,6 +8,7 @@ import { parseDirectReplayRecipe } from '@shared/schemas/direct-replay-recipe'
 import type { DownloadTask } from '@shared/types/task'
 import {
   TaskInstancePhase,
+  TaskKind,
   TaskStatus,
   TaskType,
   TransitionPhase,
@@ -51,6 +52,7 @@ import type { TorrentMetaStore } from '../torrent-meta-store'
 import { commitTaskUpdate, getTaskOrWarn, type TaskActionDeps } from './shared'
 
 export interface ReAddTaskDeps extends TaskActionDeps {
+  retryMedia?: (taskId: string) => Promise<void>
   recoverFinalization?: (taskId: string, sha256?: string) => Promise<void>
   runTaskMutation: NonNullable<TaskActionDeps['runTaskMutation']>
   persistTask: NonNullable<TaskActionDeps['persistTask']>
@@ -532,6 +534,13 @@ export async function reAddTask(
     await deps.authorizeTaskWrite?.(task)
     if (sha256) await deps.recoverFinalization(taskId, sha256)
     else await deps.recoverFinalization(taskId)
+    return
+  }
+  if (task?.kind === TaskKind.Hls) {
+    if (task.status !== TaskStatus.Error || !deps.retryMedia)
+      throw new AppError(ErrorCode.TaskNotRetryable, 'HLS retry unavailable')
+    await deps.authorizeTaskWrite?.(task)
+    await deps.retryMedia(taskId)
     return
   }
   const run = (
