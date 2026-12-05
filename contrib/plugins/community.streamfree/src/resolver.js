@@ -17,6 +17,19 @@ export function createResolver(api, platform = globalThis) {
     if (userAgent !== undefined && (typeof userAgent !== 'string' || !userAgent.trim() || /[\r\n]/.test(userAgent))) throw new Error('A valid User-Agent is required.')
     return userAgent || USER_AGENT
   }
+  const preferenceKey = source => `preferred-source:${source.url.hostname.replace(/^www\./, '')}`
+  const rememberedSource = async source => {
+    if (typeof api.storage?.get !== 'function') return undefined
+    try {
+      const value = (await api.storage.get(preferenceKey(source)))?.value
+      parser.sourceHeight(value)
+      return value
+    } catch { /* Preference thiếu, lỗi hoặc không hợp lệ thì giữ mặc định hiện tại. */ }
+  }
+  const rememberSource = async (source, sourceId) => {
+    if (typeof api.storage?.set !== 'function') return
+    try { await api.storage.set(preferenceKey(source), sourceId) } catch { /* Lỗi lưu preference không làm hỏng kết quả resolve. */ }
+  }
   const read = async (url, headers, deadline) => {
     const remaining = deadline - Date.now()
     if (remaining <= 0) throw new Error('Streamfree resolution timed out.')
@@ -65,6 +78,15 @@ export function createResolver(api, platform = globalThis) {
       const headers = { 'User-Agent': requestAgent(userAgent) }
       const html = await (await read(source.url.href, headers, Date.now() + 9000)).text()
       const catalog = parser.previewEpisode(html, source.url.href)
+      const preferred = await rememberedSource(source)
+      const selected = catalog.sources.find(item => item.id === preferred)
+      if (selected) {
+        catalog.defaultSourceId = selected.id
+        catalog.defaultHeight = selected.height
+        catalog.defaultAvailable = true
+        if (!catalog.heights.includes(selected.height)) catalog.heights.push(selected.height)
+        catalog.heights.sort((a, b) => a - b)
+      }
       return catalog
     },
     async resolve({ url, userAgent, height, sourceId }) {
@@ -90,11 +112,18 @@ export function createResolver(api, platform = globalThis) {
       const requestHeaders = { 'User-Agent': requestUserAgent }
       let playerUrl = source.kind === 'manifest' ? `https://streamfree.vip/embed/vt/${source.url.searchParams.get('vid')}` : source.url.href
       let title = ''
+      let selectedSourceId
       if (source.kind === 'episode') {
         const html = await (await read(source.url.href, requestHeaders, deadline)).text()
-        const selected = sourceId === undefined
+        let requestedSource = sourceId
+        if (sourceId === undefined && height === undefined) {
+          const preferred = await rememberedSource(source)
+          if (preferred && parser.previewEpisode(html, source.url.href).sources.some(item => item.id === preferred)) requestedSource = preferred
+        }
+        const selected = requestedSource === undefined
           ? parser.parseEpisode(html, source.url.href, height === 2160 ? '4k' : '1080p')
-          : parser.selectedEpisode(html, source.url.href, sourceId)
+          : parser.selectedEpisode(html, source.url.href, requestedSource)
+        selectedSourceId = selected.sourceId
         title = selected.title
         const frame = await (await read(selected.playerRequestUrl, { ...requestHeaders, Referer: source.url.href }, deadline)).text()
         playerUrl = ''
@@ -114,6 +143,8 @@ export function createResolver(api, platform = globalThis) {
         if (target.protocol !== 'https:' || target.origin !== 'https://streamfree.vip' || !target.pathname.startsWith('/hls/') || target.username || target.password) throw new Error('The player requested an unsupported manifest location.')
         return read(target.href, headers, deadline)
       } })
+      // Chỉ lựa chọn rõ ràng đã resolve thành công mới thay preference; fallback không ghi đè.
+      if (source.kind === 'episode' && (sourceId !== undefined || height !== undefined)) await rememberSource(source, selectedSourceId)
       return { kind: 'hls', playlist: result.playlist, baseUrl: result.baseUrl, headers, container: 'mp4', title: title || result.title || 'Streamfree video' }
     },
   }

@@ -41,9 +41,15 @@ https://hoathinh3d.ee/xem-phim-tien-nghich/tap-169-sv1.html
 ## Source selection and limits
 
 The initial default is **Vietsub 1080 V1**. Preview offers the source choices
-present on the episode page. Explicit task selections use the requested source.
-Direct player and captured manifest URLs preserve their original source.
+present on the episode page. After a successful explicit selection, plugin
+storage remembers the source separately for each website; its bare and `www`
+hostnames share one preference. Explicit task choices take priority. A missing
+saved source falls back without overwriting the preference. Preview alone and
+failed resolution do not update it. Direct player and captured manifest URLs
+preserve their original source.
 
+Preferences contain only a website key and source ID. Session nonces, media keys,
+signed media URLs, cookies and User-Agent values are not stored as preferences.
 Reviewed static player scripts may be cached; changed script hashes are rejected
 until reviewed. Captured manifest URLs require the Motrix Downloads User-Agent
 to match the browser that created the resource. Expired sessions, unsupported
