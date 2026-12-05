@@ -1,0 +1,273 @@
+name: Windows x64 - Build and Release
+run-name: Windows x64 - ${{ inputs.version }} - ${{ inputs.feature }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Source branch or commit (HLS fix: custom/hls)'
+        required: true
+        default: custom/hls
+        type: string
+      version:
+        description: 'Source version + feature revision (hls.N enables automatic updates)'
+        required: true
+        default: 2.5.1-hls.3
+        type: string
+      feature:
+        description: 'Feature name shown in the release title'
+        required: true
+        default: HLS Fix - Automatic Updates
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-fork-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_FEATURE: ${{ inputs.feature }}
+  SOURCE_REF: ${{ inputs.source_ref }}
+  BUNDLE_DIR: release-bundle
+
+jobs:
+  preflight:
+    if: github.repository == 'imrelo/Motrix' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.metadata.outputs.version }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      title: ${{ steps.metadata.outputs.title }}
+    steps:
+      - name: Checkout release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Checkout selected source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref }}
+          path: source
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Pin source commit
+        id: source
+        shell: node {0}
+        run: |
+          const { execFileSync } = require('node:child_process')
+          const { appendFileSync } = require('node:fs')
+          const sha = execFileSync('git', ['-C', 'source', 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+          if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error('Invalid source SHA')
+          appendFileSync(process.env.GITHUB_OUTPUT, `sha=${sha}\n`)
+      - name: Validate version and feature
+        id: metadata
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          PACKAGE_FILE: source/package.json
+        run: node scripts/windows-fork-release.mjs metadata
+      - name: Reject an existing tag or release
+        shell: node {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
+        run: |
+          async function main() {
+            for (const route of ['git/ref/tags/', 'releases/tags/']) {
+              const response = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/${route}${encodeURIComponent(process.env.RELEASE_TAG)}`, {
+                headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json' },
+              })
+              if (response.status !== 404) throw new Error(`Tag/release must be unused: HTTP ${response.status}`)
+            }
+          }
+          main().catch(error => { console.error(error.message); process.exitCode = 1 })
+
+  build:
+    needs: preflight
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+      PACKAGE_FILE: source/package.json
+      RELEASE_DIR: source/release
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: source
+    steps:
+      - name: Checkout release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Checkout pinned source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: 12.25.1
+          run_install: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: source/pnpm-lock.yaml
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: 1.94.1
+          targets: x86_64-pc-windows-msvc
+      - name: Test native helpers
+        run: |
+          cargo test --manifest-path packages/native-host/Cargo.toml --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path packages/finalize-fs/Cargo.toml --locked --target x86_64-pc-windows-msvc
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        env:
+          MOTRIX_SKIP_ENGINE_FETCH: '1'
+          MOTRIX_SKIP_ELECTRON_REBUILD: '1'
+      - name: Ensure Electron runtime payload
+        run: node node_modules/electron/install.js
+      - name: Fetch Windows x64 aria2
+        run: pnpm run fetch:engine --platform win32 --arch x64
+      - name: Verify third-party notices
+        run: pnpm run check:third-party-notices
+      - name: Apply fork version in temporary build checkout
+        working-directory: .
+        run: node scripts/windows-fork-release.mjs prepare
+      - name: Configure the fork update feed
+        working-directory: .
+        env:
+          CONFIG_FILE: source/electron-builder.json
+        run: node scripts/windows-fork-release.mjs configure
+      - name: Build builtin plugins
+        run: pnpm run build:builtin
+      - name: Build native host
+        run: pnpm run build:native-host -- --platform win32 --arch x64
+      - name: Build finalize filesystem helper
+        run: pnpm run build:finalize-fs -- --platform win32 --arch x64
+      - name: Build Electron application
+        run: pnpm run build:electron
+      - name: Stage Electron application
+        run: pnpm run stage:electron -- --platform win32 --arch x64
+      - name: Package unsigned Windows installer and ZIP
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: pnpm exec electron-builder --win nsis zip --x64 --publish never
+      - name: Verify Electron package
+        run: node scripts/verify-electron-package.mjs --app-dir release/win-unpacked --platform win32 --arch x64 --report release/size-reports/win32-x64.json
+      - name: Verify native host runtime imports
+        run: ./scripts/verify-windows-native-host-dependencies.ps1 -Binary release/win-unpacked/resources/bin/motrix-native-host.exe
+      - name: Smoke test packaged Windows runtime
+        run: pnpm run smoke:electron-package -- --app-dir release/win-unpacked --platform win32 --arch x64 --report release/size-reports/win32-x64-runtime.json
+      - name: Verify packaged aria2 WebSocket contract
+        env:
+          MOTRIX_ARIA2_TEST_BIN: release/win-unpacked/resources/extra/win32/x64/aria2c.exe
+        run: pnpm exec vitest run src/core/engine/aria2/engine-websocket-contract.integration.test.ts --reporter=verbose
+      - name: Extract ZIP for verification
+        run: Expand-Archive -LiteralPath "release/Motrix-$env:RELEASE_VERSION-win.zip" -DestinationPath release/zip-verify
+      - name: Verify extracted ZIP package
+        run: node scripts/verify-electron-package.mjs --app-dir release/zip-verify --platform win32 --arch x64 --report release/size-reports/win32-x64-zip.json
+      - name: Require explicit unsigned fork packages
+        run: |
+          foreach ($file in @('release/win-unpacked/Motrix.exe', "release/Motrix-Setup-$env:RELEASE_VERSION.exe")) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'NotSigned') { throw "Expected explicit unsigned output: $file" }
+          }
+      - name: Verify installed package update authority
+        env:
+          APP_DIR: release/win-unpacked
+        run: node ../scripts/windows-fork-release.mjs verify-package
+      - name: Verify ZIP package update authority
+        env:
+          APP_DIR: release/zip-verify
+        run: node ../scripts/windows-fork-release.mjs verify-package
+      - name: Assemble release bundle and SHA-256 checksums
+        working-directory: .
+        run: node scripts/windows-fork-release.mjs bundle
+      - name: Verify release bundle
+        working-directory: .
+        run: node scripts/windows-fork-release.mjs verify
+      - name: Upload verified Windows release bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-release
+          path: release-bundle/*
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload package verification reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-verification
+          path: source/release/size-reports/*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+      RELEASE_TITLE: ${{ needs.preflight.outputs.title }}
+    steps:
+      - name: Checkout trusted release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Download verified Windows bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-release
+          path: release-bundle
+      - name: Recheck release bundle before publication
+        run: node scripts/windows-fork-release.mjs verify
+      - name: Publish Windows fork prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          for (const route of ['git/ref/tags/', 'releases/tags/']) {
+            const response = await fetch(`https://api.github.com/repos/${process.env.GITHUB_REPOSITORY}/${route}${encodeURIComponent(process.env.RELEASE_TAG)}`, {
+              headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: 'application/vnd.github+json' },
+            })
+            if (response.status !== 404) throw new Error(`Tag/release must be unused: HTTP ${response.status}`)
+          }
+          NODE
+          shopt -s nullglob
+          assets=(release-bundle/*.exe release-bundle/*.zip release-bundle/*.blockmap release-bundle/*.yml)
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" \
+            --title "$RELEASE_TITLE" \
+            --notes-file release-bundle/release-notes.md \
+            --prerelease --latest=false --draft \
+            "${assets[@]}" \
+            release-bundle/SHA256SUMS.txt release-bundle/release.json
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG" >> "$GITHUB_STEP_SUMMARY"
