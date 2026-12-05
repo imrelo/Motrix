@@ -29,6 +29,7 @@ import { v7 as uuidv7 } from 'uuid'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Aria2Adapter } from '../engine/aria2/aria2-adapter'
 import { DIRECT_RESOURCE_METADATA_PROFILE } from '../engine/engine-adapter'
+import { withBtOutputAdmission } from './bt-duplicate-policy'
 import { verifyBtFiles } from './bt-file-verifier'
 import { parseBtFileLayout } from './bt-storage-layout'
 import { handleCreateTask } from './create-task-handler'
@@ -3191,7 +3192,392 @@ describe('handleCreateTask reserved-GID ownership', () => {
   })
 })
 
+describe('handleCreateTask resolved HLS seam', () => {
+  const resolved = {
+    kind: 'hls' as const,
+    playlist: '#EXTM3U\n#EXTINF:1,\nsegment.ts\n#EXT-X-ENDLIST\n',
+    baseUrl: 'https://media.example/video.m3u8',
+    container: 'mp4' as const,
+    title: 'Episode',
+    requestPolicy: { hostPermissions: ['https://media.example/*'] },
+  }
+
+  it('hands a pasted manifest to the plugin before creating an HTTP download', async () => {
+    const deps = makeDeps()
+    const uri = 'https://media.example/video.m3u8?session=fixture'
+    const resolveMedia = vi.fn(async () => resolved)
+    const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+    await handleCreateTask(
+      { ...httpRequest(), uris: [uri] },
+      { ...deps, resolveMedia, dispatchHls }
+    )
+    expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(uri)
+    expect(dispatchHls).toHaveBeenCalledOnce()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it('forwards a named source without translating it into a height', async () => {
+    const deps = makeDeps()
+    const resolveMedia = vi.fn(async () => resolved)
+    const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+    await handleCreateTask(
+      { ...httpRequest(), parseAsVideo: true, mediaSourceId: 'dubbed_v2' },
+      {
+        ...deps,
+        resolveMedia,
+        dispatchHls,
+      }
+    )
+    expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(
+      'https://a/b',
+      undefined,
+      { sourceId: 'dubbed_v2' }
+    )
+    expect(dispatchHls).toHaveBeenCalledOnce()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it('rejects a selected source when its plugin is unavailable', async () => {
+    const deps = makeDeps()
+    await expect(
+      handleCreateTask(
+        { ...httpRequest(), mediaSourceId: 'dubbed_v2' },
+        { ...deps, resolveMedia: async () => null, dispatchHls: vi.fn() }
+      )
+    ).rejects.toThrow()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it.each([1080, 2160])(
+    'routes plugin preview quality %i through native HLS instead of yt-dlp',
+    async (height) => {
+      const deps = makeDeps()
+      const resolveMedia = vi.fn(async () => resolved)
+      const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+      const result = await handleCreateTask(
+        { ...httpRequest(), mediaHeight: height, parseAsVideo: true },
+        {
+          ...deps,
+          resolveMedia,
+          dispatchHls,
+        }
+      )
+      expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(
+        'https://a/b',
+        undefined,
+        { exactHeight: height }
+      )
+      expect(dispatchHls).toHaveBeenCalledOnce()
+      expect(deps.addUri).not.toHaveBeenCalled()
+      expect(result.taskId).toBeTruthy()
+    }
+  )
+
+  it('does not save page HTML when a claimed plugin declines the selected media', async () => {
+    const deps = makeDeps()
+    await expect(
+      handleCreateTask(
+        { ...httpRequest(), mediaHeight: 2160, parseAsVideo: true },
+        {
+          ...deps,
+          resolveMedia: async () => null,
+          dispatchHls: vi.fn(),
+        }
+      )
+    ).rejects.toThrow()
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it('dispatches native HLS with the reserved task ID, receipt and resolved directory', async () => {
+    const deps = makeDeps({ prepareSaveDir: async () => '/resolved' })
+    const resolveMedia = vi.fn(async () => resolved)
+    const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+    const hook = vi.fn()
+    const probe = vi.fn()
+    const requestId = uuidv7()
+    const result = await handleCreateTask(
+      { ...httpRequest(), requestId },
+      {
+        ...deps,
+        resolveMedia,
+        dispatchHls,
+        orchestrator: { runBeforeCreateHttp: hook } as never,
+        directResourceValidator: { capture: probe, probe },
+      }
+    )
+    expect(resolveMedia).toHaveBeenCalledWith('https://a/b')
+    expect(dispatchHls).toHaveBeenCalledOnce()
+    expect(dispatchHls.mock.calls[0][0]).toMatchObject({
+      taskId: result.taskId,
+      saveDir: '/resolved',
+      finalName: 'Episode.mp4',
+      sourceMeta: null,
+      receipt: {
+        createRequestId: requestId,
+        createRequestFingerprint: expect.any(String),
+      },
+      resolved,
+    })
+    for (const fn of [deps.addUri, hook, probe])
+      expect(fn).not.toHaveBeenCalled()
+  })
+
+  it('preserves a promoted waiting parent identity, creation time and explicit filename', async () => {
+    const deps = makeDeps()
+    const requestId = uuidv7()
+    const waiting = makeTestTask({
+      id: requestId,
+      createdAt: 123,
+      instances: [
+        {
+          instanceId: `selection:${requestId}`,
+          motrixId: requestId,
+          gid: null,
+          phase: TaskInstancePhase.HttpDownload,
+          status: TaskStatus.Queued,
+          progress: 0,
+          totalBytes: 0,
+          downloadedBytes: 0,
+          uploadedBytes: 0,
+          diskPath: '',
+          transitionPhase: TransitionPhase.Idle,
+          uris: [],
+          uriHash: null,
+          payload: { mediaSelectionPhase: 'starting' },
+          createdAt: 123,
+          updatedAt: 123,
+        },
+      ],
+    })
+    vi.mocked(deps.taskManager.getById).mockReturnValue(waiting)
+    const dispatchHls = vi.fn(async (adapted) => ({ taskId: adapted.taskId }))
+    const result = await handleCreateTask(
+      { ...httpRequest(), requestId, filename: 'My clip.webm' },
+      { ...deps, resolveMedia: async () => resolved, dispatchHls },
+      { selectionTaskId: requestId }
+    )
+    expect(result.taskId).toBe(requestId)
+    expect(dispatchHls).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: requestId,
+        createdAt: 123,
+        finalName: 'My clip.mp4',
+      })
+    )
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      name: 'explicit quality',
+      uri: 'https://www.youtube.com/watch?v=fixture',
+      request: { mediaHeight: 720 },
+      options: { exactHeight: 720 },
+    },
+    {
+      name: 'manual page extraction',
+      uri: 'https://custom.example/episode',
+      request: { parseAsVideo: true },
+      options: { forcePageExtraction: true },
+    },
+    {
+      name: 'explicit task proxy',
+      uri: 'https://www.youtube.com/watch?v=fixture',
+      request: { proxy: 'proxy.example:8080' },
+      options: { taskProxy: 'http://proxy.example:8080/' },
+    },
+  ])(
+    'preserves yt-dlp routing for $name instead of using the HLS candidate',
+    async ({ uri, request, options }) => {
+      const deps = makeDeps()
+      const dispatchHls = vi.fn()
+      const resolveMedia = vi.fn(async () => ({
+        kind: 'mux' as const,
+        videoUrl: 'https://cdn.example/video.mp4',
+        audioUrl: 'https://cdn.example/audio.m4a',
+        container: 'mp4' as const,
+      }))
+      const dispatchMux = vi.fn(async () => ({ taskId: 'upstream-media' }))
+      const result = await handleCreateTask(
+        { ...httpRequest(), uris: [uri], ...request },
+        {
+          ...deps,
+          allowManualPageExtraction: true,
+          dispatchHls,
+          resolveMedia,
+          dispatchMux,
+        }
+      )
+      expect(dispatchHls).not.toHaveBeenCalled()
+      expect(resolveMedia).toHaveBeenCalledWith(uri, undefined, options)
+      expect(dispatchMux).toHaveBeenCalledOnce()
+      expect(result.taskId).toBe('upstream-media')
+      expect(deps.addUri).not.toHaveBeenCalled()
+    }
+  )
+
+  it('keeps every mirror URI on the direct engine path when HLS and yt-dlp are available', async () => {
+    const deps = makeDeps()
+    const uris = [
+      'https://www.youtube.com/watch?v=fixture',
+      'https://mirror.example/file.mp4',
+    ]
+    const dispatchHls = vi.fn()
+    const resolveMedia = vi.fn()
+    const dispatchMux = vi.fn()
+    await handleCreateTask(
+      { ...httpRequest(), uris },
+      { ...deps, dispatchHls, resolveMedia, dispatchMux }
+    )
+    for (const fn of [dispatchHls, resolveMedia, dispatchMux])
+      expect(fn).not.toHaveBeenCalled()
+    expect(deps.addUri).toHaveBeenCalledOnce()
+    expect(deps.addUri.mock.calls[0][0]).toEqual(uris)
+  })
+
+  it('uses the ordinary HTTP path when no resolver accepts the URL', async () => {
+    const deps = makeDeps()
+    const dispatchHls = vi.fn()
+    await handleCreateTask(httpRequest(), {
+      ...deps,
+      resolveMedia: async () => null,
+      dispatchHls,
+    })
+    expect(dispatchHls).not.toHaveBeenCalled()
+    expect(deps.addUri).toHaveBeenCalledOnce()
+  })
+
+  it('does not fall back to downloading HTML after a recognized HLS dispatch fails', async () => {
+    const deps = makeDeps()
+    const failure = new Error('resolved input expired')
+    await expect(
+      handleCreateTask(httpRequest(), {
+        ...deps,
+        resolveMedia: async () => resolved,
+        dispatchHls: async () => {
+          throw failure
+        },
+      })
+    ).rejects.toBe(failure)
+    expect(deps.addUri).not.toHaveBeenCalled()
+  })
+})
+
 describe('handleCreateTask mux pre-resolve seam', () => {
+  it('resolves outside output admission while keeping name picking and engine admission inside it', async () => {
+    const deps = makeDeps()
+    const entered = Promise.withResolvers<void>()
+    const releaseOutput = Promise.withResolvers<void>()
+    const releaseResolver = Promise.withResolvers<null>()
+    deps.resolveMedia = vi.fn(() => releaseResolver.promise)
+    const blocker = withBtOutputAdmission('/d', async () => {
+      entered.resolve()
+      await releaseOutput.promise
+    })
+    const pending: Promise<unknown>[] = [blocker]
+    try {
+      await entered.promise
+      const creating = handleCreateTask(httpRequest(), deps)
+      pending.push(creating)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(deps.resolveMedia).toHaveBeenCalledExactlyOnceWith('https://a/b')
+      expect(deps.pick).not.toHaveBeenCalled()
+      expect(deps.addUri).not.toHaveBeenCalled()
+      releaseResolver.resolve(null)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(deps.pick).not.toHaveBeenCalled()
+      expect(deps.addUri).not.toHaveBeenCalled()
+      releaseOutput.resolve()
+      await expect(creating).resolves.toMatchObject({ outcome: 'created' })
+      expect(deps.resolveMedia).toHaveBeenCalledOnce()
+      expect(deps.pick).toHaveBeenCalledOnce()
+      expect(deps.addUri).toHaveBeenCalledOnce()
+    } finally {
+      releaseResolver.resolve(null)
+      releaseOutput.resolve()
+      await Promise.allSettled(pending)
+    }
+  })
+
+  it('fences a proxy generation change during media preflight before name picking or dispatch', async () => {
+    const deps = makeDeps()
+    const entered = Promise.withResolvers<void>()
+    const releaseResolver = Promise.withResolvers<null>()
+    deps.resolveMedia = vi.fn(async () => {
+      entered.resolve()
+      return releaseResolver.promise
+    })
+    const creating = handleCreateTask(httpRequest(), deps)
+    const rejected = expect(creating).rejects.toThrow(
+      'applied download proxy policy changed'
+    )
+    try {
+      await entered.promise
+      ;(
+        deps.directResourceProxyPolicy as AppliedDownloadProxyPolicy
+      ).markUnavailable()
+      releaseResolver.resolve(null)
+      await rejected
+      expect(deps.pick).not.toHaveBeenCalled()
+      expect(deps.addUri).not.toHaveBeenCalled()
+      expect(deps.reserveEngineTaskId).not.toHaveBeenCalled()
+    } finally {
+      releaseResolver.resolve(null)
+      await Promise.allSettled([creating, rejected])
+    }
+  })
+
+  it.each([undefined, 'bridge'] as const)(
+    'does not let pending media resolution block unrelated HTTP creation in the same directory (source: %s)',
+    async (source) => {
+      const deps = makeDeps()
+      const slowUri = 'https://media.example/watch/slow'
+      const directUri = 'https://downloads.example/archive.zip'
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<null>()
+      deps.resolveMedia = vi.fn(async (uri) => {
+        if (uri !== slowUri) return null
+        entered.resolve()
+        return release.promise
+      })
+      const pending: Promise<unknown>[] = []
+      try {
+        const slow = handleCreateTask(
+          { ...httpRequest(), uris: [slowUri], filename: 'slow-video.mp4' },
+          deps
+        )
+        pending.push(slow)
+        await Promise.race([
+          entered.promise,
+          slow.then(() => {
+            throw new Error(
+              'Slow request completed before entering its resolver'
+            )
+          }),
+        ])
+        const direct = handleCreateTask(
+          { ...httpRequest(), uris: [directUri], filename: 'archive.zip' },
+          deps,
+          source ? { source } : {}
+        )
+        pending.push(direct)
+        // Một vòng event loop đủ cho pipeline toàn Promise đã stub; resolver vẫn pending.
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(deps.addUri).toHaveBeenCalledWith(
+          [directUri],
+          expect.objectContaining({ dir: '/d', out: 'archive.zip.motrix' })
+        )
+        expect(
+          deps.addUri.mock.calls.some(([uris]) => uris.includes(slowUri))
+        ).toBe(false)
+        await expect(direct).resolves.toMatchObject({ outcome: 'created' })
+      } finally {
+        release.resolve(null)
+        await Promise.allSettled(pending)
+      }
+    }
+  )
+
   it('carries an explicit proxy, name and duration from page resolution into a mux task', async () => {
     const resolveMedia = vi.fn().mockResolvedValue({
       kind: 'mux',
@@ -3463,6 +3849,7 @@ describe('handleCreateTask mux pre-resolve seam', () => {
   it.each([
     {
       name: 'ordinary unknown URL',
+      resolveExpected: true,
       uris: ['https://example.com/page'],
       checked: false,
       localForm: true,
@@ -3481,6 +3868,7 @@ describe('handleCreateTask mux pre-resolve seam', () => {
     },
     {
       name: 'remote creator',
+      resolveExpected: true,
       uris: ['https://example.com/page'],
       checked: true,
       localForm: false,
@@ -3501,7 +3889,7 @@ describe('handleCreateTask mux pre-resolve seam', () => {
     },
   ])(
     'keeps $name on the normal engine path',
-    async ({ uris, checked, localForm, source }) => {
+    async ({ uris, checked, localForm, source, resolveExpected }) => {
       const deps = makeDeps()
       const resolveMedia = vi.fn()
       await handleCreateTask(
@@ -3509,7 +3897,9 @@ describe('handleCreateTask mux pre-resolve seam', () => {
         { ...deps, resolveMedia, allowManualPageExtraction: localForm },
         source ? { source } : {}
       )
-      expect(resolveMedia).not.toHaveBeenCalled()
+      if (resolveExpected)
+        expect(resolveMedia).toHaveBeenCalledExactlyOnceWith(uris[0])
+      else expect(resolveMedia).not.toHaveBeenCalled()
       expect(deps.addUri.mock.calls[0]?.[0]).toEqual(uris)
     }
   )
