@@ -139,6 +139,7 @@ export interface BridgeReceiverDeps {
    * Defaults to the startup path for shells/tests without dynamic resolution.
    */
   resolveFfmpegBinaryPath?: () => Promise<string | null>
+  getHlsMaxConcurrentSegments?: () => number | undefined
   taskManager: TaskManager
   activityRecorder: TaskActivityRecorder
   /** Coalesced / immediate TaskUpdated publication (TaskUpdatePublisher),
@@ -289,6 +290,7 @@ export class BridgeReceiver {
           publishTaskUpdate: deps.publishTaskUpdate,
           publishTaskUpdateNow: deps.publishTaskUpdateNow,
           resolveFfmpegBinaryPath,
+          getHlsMaxConcurrentSegments: deps.getHlsMaxConcurrentSegments,
           pickName: deps.pickName,
           persist: deps.persistTask,
           persistTaskWithOccurrence: deps.persistTaskWithOccurrence,

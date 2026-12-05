@@ -19,6 +19,7 @@ interface Aria2Rpc {
     gid: string,
     keys?: string[]
   ): Promise<{
+    status?: string
     completedLength?: string
     totalLength?: string
     downloadSpeed?: string
@@ -136,12 +137,14 @@ export class Aria2SegmentClient implements SegmentAria2 {
    * byte info for this gid this tick" and simply skip it.
    */
   async tellStatus(gid: string): Promise<{
+    status?: string
     completedLength: number
     totalLength: number
     downloadSpeed?: number
   } | null> {
     try {
       const raw = await this.rpc.tellStatus(gid, [
+        'status',
         'completedLength',
         'totalLength',
         'downloadSpeed',
@@ -153,6 +156,7 @@ export class Aria2SegmentClient implements SegmentAria2 {
       }
       const speed = Number(raw.downloadSpeed)
       return {
+        ...(raw.status === undefined ? {} : { status: raw.status }),
         completedLength,
         totalLength,
         ...(Number.isFinite(speed) && speed >= 0

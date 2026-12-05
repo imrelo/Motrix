@@ -20,6 +20,7 @@ function makeFakeRpc() {
     gid: string,
     keys?: string[]
   ) => Promise<{
+    status?: string
     completedLength?: string
     totalLength?: string
     downloadSpeed?: string
@@ -62,6 +63,7 @@ function makeFakeRpc() {
         gid: string,
         keys?: string[]
       ) => Promise<{
+        status?: string
         completedLength?: string
         totalLength?: string
         downloadSpeed?: string
@@ -297,6 +299,7 @@ describe('Aria2SegmentClient', () => {
   it('tellStatus parses aria2 string lengths to numbers', async () => {
     const { rpc, setTellStatus, tellStatusCalls } = makeFakeRpc()
     setTellStatus(async () => ({
+      status: 'complete',
       completedLength: '1024',
       totalLength: '4096',
       downloadSpeed: '2048',
@@ -306,15 +309,16 @@ describe('Aria2SegmentClient', () => {
     const result = await client.tellStatus('gid-7')
 
     expect(result).toEqual({
+      status: 'complete',
       completedLength: 1024,
       totalLength: 4096,
       downloadSpeed: 2048,
     })
-    // Request only transfer counters.
+    // Đọc cả trạng thái để khôi phục completion notification bị bỏ lỡ.
     expect(tellStatusCalls).toEqual([
       {
         gid: 'gid-7',
-        keys: ['completedLength', 'totalLength', 'downloadSpeed'],
+        keys: ['status', 'completedLength', 'totalLength', 'downloadSpeed'],
       },
     ])
   })

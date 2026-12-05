@@ -1449,6 +1449,8 @@ async function main() {
     channel: settingsManager.getApp().updateChannel,
   })
   const pageTransfers = createPageTransfers({
+    getHlsMaxConcurrentSegments: () =>
+      settingsManager.getMedia().hlsMaxConcurrentSegments,
     mediaMetaStore,
     taskManager,
     eventBus,

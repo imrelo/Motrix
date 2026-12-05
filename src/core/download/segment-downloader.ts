@@ -45,6 +45,7 @@ export interface SegmentAria2 {
    * progress from aria2's own view of each segment.
    */
   tellStatus(gid: string): Promise<{
+    status?: string
     completedLength: number
     totalLength: number
     downloadSpeed?: number
@@ -161,10 +162,48 @@ function buildHeaders(
 // SegmentDownloader
 // ---------------------------------------------------------------------------
 
+export class SegmentDownloadSlots {
+  private active = 0
+  private readonly listeners = new Set<() => void>()
+  private nextListener = 0
+
+  constructor(public limit: number) {}
+
+  setLimit(limit: number): void {
+    this.limit = limit
+  }
+
+  acquire(): boolean {
+    if (this.active >= this.limit) return false
+    this.active++
+    return true
+  }
+
+  release(): void {
+    this.active--
+    const listeners = [...this.listeners]
+    for (let index = 0; index < listeners.length; index++) {
+      const listener = listeners[(this.nextListener + index) % listeners.length]
+      if (listener) queueMicrotask(listener)
+    }
+    this.nextListener++
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+}
+
 export class SegmentDownloader {
   private readonly aria2: SegmentAria2
   private readonly tmpDir: string
   private readonly concurrency: number
+  private readonly slots: SegmentDownloadSlots | undefined
+  private heldSlots = 0
+  private readonly slotGids = new Set<string>()
+  private resumeGid: ((gid: string) => Promise<void>) | null = null
+  private unsubscribeSlots: (() => void) | null = null
 
   /** Maps a live gid → its Job record. */
   private readonly activeJobs = new Map<string, Job>()
@@ -186,6 +225,9 @@ export class SegmentDownloader {
   private readonly pausedGids = new Set<string>()
   private readonly pendingPauses = new Map<string, Promise<void>>()
   private continueRun: (() => void) | null = null
+  private settleTerminal:
+    | ((gid: string, status?: string) => Promise<void> | undefined)
+    | null = null
   private requestPolicy: MediaRequestPolicy | undefined
   private requestUrl: string | undefined
 
@@ -197,11 +239,13 @@ export class SegmentDownloader {
     aria2: SegmentAria2
     tmpDir: string
     concurrency?: number
+    slots?: SegmentDownloadSlots
     pollScheduler?: PollScheduler
   }) {
     this.aria2 = deps.aria2
     this.tmpDir = deps.tmpDir
-    this.concurrency = deps.concurrency ?? 16
+    this.concurrency = deps.concurrency ?? deps.slots?.limit ?? 16
+    this.slots = deps.slots
     this.pollScheduler = deps.pollScheduler ?? realPollScheduler
   }
 
@@ -222,9 +266,16 @@ export class SegmentDownloader {
     const operation = Promise.resolve()
       .then(() => this.pauseGid?.(gid))
       .then(() => {
-        if (this.activeGids.has(gid)) this.pausedGids.add(gid)
+        if (this.activeGids.has(gid)) {
+          this.pausedGids.add(gid)
+          this.releaseSharedGid(gid)
+        }
       })
-      .catch((error) => {
+      .catch(async (error) => {
+        if (this.activeGids.has(gid)) {
+          const status = await this.aria2.tellStatus(gid).catch(() => null)
+          await this.settleTerminal?.(gid, status?.status)
+        }
         if (this.activeGids.has(gid)) throw error
       })
       .finally(() => this.pendingPauses.delete(gid))
@@ -246,6 +297,10 @@ export class SegmentDownloader {
     return this.enqueueControl(async () => {
       try {
         await this.pauseNow(controlGid)
+      } catch (error) {
+        // Lỗi control thật phải kết thúc run, tránh UI Downloading nhưng scheduler bị khóa.
+        this.rejectRun?.(error as Error)
+        throw error
       } finally {
         this.queuedPauses--
       }
@@ -287,17 +342,24 @@ export class SegmentDownloader {
         throw error
       }
     }
+    this.resumeGid = controlGid
     await Promise.all(
       [...this.pausedGids].map(async (gid) => {
         if (!this.activeGids.has(gid)) return
+        if (this.slots && !this.slots.acquire()) return
+        if (this.slots) {
+          this.heldSlots++
+          this.slotGids.add(gid)
+        }
         try {
           await controlGid(gid)
+          this.pausedGids.delete(gid)
         } catch (error) {
+          this.releaseSharedGid(gid)
           if (this.activeGids.has(gid)) throw error
         }
       })
     )
-    this.pausedGids.clear()
     this.paused = this.pauseRequested || this.queuedPauses > 0
     this.pauseGid = null
     if (!this.paused) this.continueRun?.()
@@ -305,10 +367,22 @@ export class SegmentDownloader {
 
   /** Stop the byte-poll loop; idempotent, safe on every exit path. */
   private stopPolling(): void {
+    this.unsubscribeSlots?.()
+    this.unsubscribeSlots = null
     if (this.stopPoll) {
       this.stopPoll()
       this.stopPoll = null
     }
+  }
+
+  private releaseSharedSlot(): void {
+    if (this.heldSlots === 0) return
+    this.heldSlots--
+    this.slots?.release()
+  }
+
+  private releaseSharedGid(gid: string): void {
+    if (this.slotGids.delete(gid)) this.releaseSharedSlot()
   }
 
   private trackOperation(operation: Promise<void>): void {
@@ -352,6 +426,8 @@ export class SegmentDownloader {
     this.pauseRequested = false
     this.pauseGid = null
     this.pausedGids.clear()
+    this.slotGids.clear()
+    this.resumeGid = null
     this.requestPolicy = requestPolicy
     this.requestUrl = plan.init?.url ?? plan.segments[0]?.url
     this.rejectRun = null
@@ -411,14 +487,13 @@ export class SegmentDownloader {
           return
         }
 
-        this.rejectRun = reject
-
         const fail = (err: Error) => {
           this.cancelled = true
           this.stopPolling()
           this.rejectRun = null
           reject(err)
         }
+        this.rejectRun = fail
 
         const report = () => {
           if (this.cancelled) return
@@ -463,8 +538,7 @@ export class SegmentDownloader {
           resolve(buildResult())
         }
 
-        // Register callbacks once
-        this.aria2.onComplete((gid) => {
+        const completeGid = (gid: string) => {
           const job = this.activeJobs.get(gid)
           if (!job) return
           this.activeJobs.delete(gid)
@@ -501,13 +575,14 @@ export class SegmentDownloader {
               completed: true,
             })
             report()
-            releaseSlot()
+            releaseSlot(gid)
             resolveWhenDone()
           })().catch((err: Error) => fail(err))
           this.trackOperation(operation)
-        })
+          return operation
+        }
 
-        this.aria2.onError((gid) => {
+        const errorGid = (gid: string) => {
           const job = this.activeJobs.get(gid)
           if (!job) return
           this.activeJobs.delete(gid)
@@ -528,6 +603,7 @@ export class SegmentDownloader {
             await this.purgeResult(gid)
             this.settlingGids.delete(gid)
             running--
+            this.releaseSharedGid(gid)
 
             if (this.cancelled) return
             if (job.retriesLeft > 0) {
@@ -543,6 +619,20 @@ export class SegmentDownloader {
             }
           })().catch((err: Error) => fail(err))
           this.trackOperation(operation)
+          return operation
+        }
+
+        // Notification và polling dùng chung handler để mỗi GID chỉ được ghi nhận một lần.
+        const settleTerminal = (gid: string, status?: string) => {
+          if (status === 'complete') return completeGid(gid)
+          if (status === 'error' || status === 'removed') return errorGid(gid)
+        }
+        this.settleTerminal = settleTerminal
+        this.aria2.onComplete((gid) => {
+          void completeGid(gid)
+        })
+        this.aria2.onError((gid) => {
+          void errorGid(gid)
         })
 
         // ── Byte poll ────────────────────────────────────────────────────
@@ -590,6 +680,7 @@ export class SegmentDownloader {
                     totalBytes,
                     completed: false,
                   })
+                  await settleTerminal(gid, s.status)
                 }
               }
             }
@@ -625,6 +716,7 @@ export class SegmentDownloader {
               })
             } catch (err) {
               running--
+              this.releaseSharedSlot()
               if (!this.cancelled) fail(err as Error)
               return
             }
@@ -636,6 +728,7 @@ export class SegmentDownloader {
             }
             this.activeJobs.set(gid, job)
             this.activeGids.add(gid)
+            if (this.slots) this.slotGids.add(gid)
             if (this.paused) await this.pauseActiveGid(gid)
           })().catch((err: Error) => {
             // At this point addUri succeeded and cancellation owns the gid.
@@ -646,18 +739,36 @@ export class SegmentDownloader {
           this.trackOperation(operation)
         }
 
-        const releaseSlot = () => {
+        const releaseSlot = (gid: string) => {
           running--
-          drain()
+          this.releaseSharedGid(gid)
+          if (!this.slots) drain()
         }
 
         const drain = () => {
+          if (this.cancelled || this.paused) return
+          if (this.slots && this.resumeGid) {
+            for (const gid of this.pausedGids) {
+              if (!this.activeGids.has(gid)) continue
+              if (!this.slots.acquire()) return
+              this.heldSlots++
+              this.slotGids.add(gid)
+              this.pausedGids.delete(gid)
+              const operation = this.resumeGid(gid).catch((error: Error) => {
+                this.releaseSharedGid(gid)
+                if (!this.cancelled) fail(error)
+              })
+              this.trackOperation(operation)
+            }
+          }
           while (
             !this.cancelled &&
             !this.paused &&
-            running < this.concurrency &&
+            (this.slots || running < this.concurrency) &&
             (retryJobs.length > 0 || nextJob < jobs.length)
           ) {
+            if (this.slots && !this.slots.acquire()) break
+            if (this.slots) this.heldSlots++
             const next = retryJobs.shift() ?? jobs[nextJob++]
             if (next !== undefined) submitJob(next)
           }
@@ -668,6 +779,7 @@ export class SegmentDownloader {
         }
 
         // Start the byte poll and kick off the initial batch.
+        this.unsubscribeSlots = this.slots?.subscribe(drain) ?? null
         this.stopPoll = this.pollScheduler(pollOnce)
         drain()
       }
@@ -692,5 +804,7 @@ export class SegmentDownloader {
     this.activeGids.clear()
     this.settlingGids.clear()
     this.activeJobs.clear()
+    this.slotGids.clear()
+    while (this.heldSlots > 0) this.releaseSharedSlot()
   }
 }

@@ -7,6 +7,7 @@ import type {
 import {
   type SegmentAria2,
   SegmentDownloader,
+  type SegmentDownloadSlots,
 } from '@core/download/segment-downloader'
 import type { SegmentPlan } from '@core/media/segment-plan'
 import { Events } from '@shared/protocol/events'
@@ -276,6 +277,63 @@ describe('MediaTaskCoordinator.start', () => {
   })
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('shares the saved HLS cap across tracks and reads the current value again on resume', async () => {
+    let limit = 7
+    const pools: Array<SegmentDownloadSlots | undefined> = []
+    const fakes: ReturnType<typeof makeDownloaderFake>[] = []
+    const { deps } = makeDeps({
+      getHlsMaxConcurrentSegments: () => limit,
+      makeDownloader: (_dir, slots) => {
+        pools.push(slots)
+        const fake = makeDownloaderFake({ hang: true })
+        fakes.push(fake)
+        return fake as unknown as SegmentDownloader
+      },
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    const { taskId } = await coordinator.submit({
+      ...baseJob(),
+      kind: 'hls',
+      audio: videoOnlyPlan(),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(pools).toHaveLength(2)
+    expect(pools[0]).toBe(pools[1])
+    expect(pools[0]?.limit).toBe(7)
+    await coordinator.pause(taskId, async () => {})
+    limit = 2
+    await coordinator.resume(taskId, async () => {})
+    expect(pools[0]?.limit).toBe(2)
+    expect(fakes.every((fake) => fake.resume.mock.calls.length === 1)).toBe(
+      true
+    )
+    await coordinator.cancel(taskId)
+    await coordinator.stopAndDrain()
+  })
+
+  it('reads the current setting for each new HLS task while keeping other media kinds unchanged', async () => {
+    let limit = 4
+    const pools: Array<SegmentDownloadSlots | undefined> = []
+    const { deps } = makeDeps({
+      getHlsMaxConcurrentSegments: () => limit,
+      makeDownloader: (_dir, slots) => {
+        pools.push(slots)
+        return makeDownloaderFake() as unknown as SegmentDownloader
+      },
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    for (const kind of ['hls', 'hls', 'dash', 'mux'] as const) {
+      await coordinator.start({ ...baseJob(), kind })
+      limit++
+    }
+    expect(pools.map((pool) => pool?.limit)).toEqual([
+      4,
+      5,
+      undefined,
+      undefined,
+    ])
   })
 
   it('routes media controls through the scheduler and forwards its request policy', async () => {

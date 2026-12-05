@@ -2916,6 +2916,8 @@ async function initializeMainProcess(): Promise<void> {
   const segmentAria2Client = new Aria2SegmentClient(rpcClient, adapter)
   segmentClient = segmentAria2Client
   const transfers = createPageTransfers({
+    getHlsMaxConcurrentSegments: () =>
+      settingsManager.getMedia().hlsMaxConcurrentSegments,
     taskManager,
     activityRecorder: activeTaskActivityService,
     mediaMetaStore,
