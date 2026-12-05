@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 1,
+  "id": "community.streamfree",
+  "name": "Streamfree Native HLS",
+  "version": "0.1.10",
+  "description": "Resolve Yanhh3d, Hoathinh3d and Streamfree videos into Motrix native HLS downloads.",
+  "categories": ["site-resolver"],
+  "engines": { "motrix": ">=2.5.2-hls.1 <2.5.2" },
+  "main": "dist/plugin.js",
+  "permissions": ["http", "storage"],
+  "hostPermissions": ["https://yanhh3d.ee/*", "https://www.yanhh3d.ee/*", "https://hoathinh3d.ee/*", "https://www.hoathinh3d.ee/*", "https://streamfree.vip/*", "https://p16-ad-site-sign-sg.tiktokcdn.com/*", "https://p19-ad-site-sign-sg.tiktokcdn.com/*", "https://photos.donghuavip19.com/*", "https://photos.donghuavip16.com/*", "https://photos.donghuavip11.com/*", "https://photos.donghuavip12.com/*", "https://photos.donghuavip15.com/*"],
+  "activationEvents": ["onTaskType:http"],
+  "contributes": {
+    "hooks": { "beforeCreate": { "role": "resolve" } },
+    "commands": [{
+      "id": "community.streamfree.preview", "title": "Preview Streamfree episode", "public": true,
+      "argsSchema": { "type": "object", "properties": { "url": { "type": "string" }, "userAgent": { "type": "string" } }, "required": ["url"], "additionalProperties": false },
+      "resultSchema": {}
+    }, {
+      "id": "community.streamfree.resolve", "title": "Resolve Streamfree video", "public": true,
+      "argsSchema": { "type": "object", "properties": { "url": { "type": "string" }, "cookies": { "type": "string" }, "userAgent": { "type": "string" }, "height": { "type": "integer", "enum": [1080, 2160] }, "sourceId": { "type": "string", "enum": ["tiktik", "pro", "vip4k", "vip4k_v2", "tiktm", "pro_tm", "vip4ktm", "vip4ktm_v2"] } }, "required": ["url"], "additionalProperties": false },
+      "resultSchema": {}
+    }]
+  }
+}
