@@ -79,6 +79,33 @@ describe('MediaMetaStore', () => {
     }
   })
 
+  it('resets the same task metadata for HLS Retry and checkpoints the replacement progress', async () => {
+    store.update(metaPath, 'video', completed)
+    await store.release(metaPath)
+    const replacement = {
+      ...video,
+      init: undefined,
+      segments: [{ index: 0, url: 'https://cdn.test/fresh.ts' }],
+    }
+    expect(await store.reset('task-1', { video: replacement })).toBe(metaPath)
+    expect(await store.read(metaPath)).toMatchObject([
+      { progress: 0, completedBytes: 0 },
+    ])
+    expect(await fs.readdir(path.dirname(metaPath))).toEqual(['files.json'])
+    store.update(metaPath, 'video', {
+      ...completed,
+      downloadedBytes: 25,
+      totalBytes: 25,
+    })
+    await store.release(metaPath)
+    expect(
+      await new MediaMetaStoreImpl(path.join(root, 'media')).read(metaPath)
+    ).toMatchObject([{ progress: 1, completedBytes: 25 }])
+    await expect(store.reset('../outside', { video })).rejects.toThrow(
+      'Invalid'
+    )
+  })
+
   it('returns live progress and saves it across store recreation without caching history', async () => {
     store.update(metaPath, 'video', completed)
     store.update(metaPath, 'audio', {

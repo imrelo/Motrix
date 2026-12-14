@@ -3,6 +3,7 @@ import {
   mediaRequestHeaders,
   stripHopByHopHeaders,
 } from '@core/bridge-receiver/header-replay'
+import type { AdaptedResolvedHls } from '@core/bridge-receiver/pipelines/hls-dash-pipeline'
 import { ensureMediaExtension } from '@core/bridge-receiver/pipelines/media-final-name'
 import {
   type AdaptedMux,
@@ -36,12 +37,13 @@ import type { SettingsManager } from '@core/settings/settings-manager'
 import { INCOMPLETE_SUFFIX } from '@shared/constants/incomplete'
 import { AppError, ErrorCode } from '@shared/errors'
 import { formatFileSelection } from '@shared/lib/file-selection-ranges'
-import { classifyMediaUrl } from '@shared/lib/media-url'
+import { classifyMediaUrl, isHlsManifestUrl } from '@shared/lib/media-url'
 import type {
   TaskCreateRequest,
   TaskCreateSuccessResult,
 } from '@shared/schemas/add-task'
 import { taskCreateRequestSchema } from '@shared/schemas/add-task'
+import { parseHlsRetrySource } from '@shared/schemas/hls-retry-source'
 import { mediaSelectionPhase } from '@shared/types/media-selection-task'
 import type { BeforeCreateHttpContextDTO } from '@shared/types/plugin-hooks'
 import type {
@@ -219,6 +221,7 @@ export interface CreateTaskDeps {
    *  resolution; a mux result without it is surfaced as an engine error
    *  rather than a doomed HTTP attempt. */
   dispatchMux?: (adapted: AdaptedMux) => Promise<{ taskId: string }>
+  dispatchHls?: (adapted: AdaptedResolvedHls) => Promise<{ taskId: string }>
   /** Re-adds a terminal BT task against its final layout with integrity
    * checking. Shell command handlers inject the existing reAddTask action. */
   reuseExistingBt?: (taskId: string) => Promise<void>
@@ -252,6 +255,96 @@ export interface CreateTaskOptions {
 
 type AdmittedCreateOptions = CreateTaskOptions & {
   receipt?: CreateRequestReceipt
+}
+
+interface PreparedMediaResolution {
+  uri: string
+  resolution: Awaited<ReturnType<MediaResolver>>
+  taskProxy?: string
+}
+
+async function prepareMediaResolution(
+  req: Extract<TaskCreateRequest, { type: 'http' }>,
+  deps: CreateTaskDeps,
+  opts: AdmittedCreateOptions,
+  appliedProxySnapshot?: AppliedDownloadProxySnapshot
+): Promise<PreparedMediaResolution | null> {
+  const uris = admitDownloadSources(req.uris, 'input', [
+    'http',
+    'https',
+    'ftp',
+  ]).map((source) => source.sourceUrl)
+  if (uris[0].startsWith('ftp:')) return null
+  const uri = uris.length === 1 ? uris[0] : undefined
+  if (
+    req.mediaSourceId &&
+    (!uri || req.proxy?.trim() || !deps.resolveMedia || !deps.dispatchHls)
+  )
+    throw new AppError(
+      ErrorCode.TaskCreateFailed,
+      'settings.integration.media.pipelineUnavailable'
+    )
+  if (
+    !uri ||
+    !deps.resolveMedia ||
+    opts.source === 'bridge' ||
+    !(
+      classifyMediaUrl(uri) !== 'direct-file' ||
+      (isHlsManifestUrl(uri) &&
+        !req.mediaHeight &&
+        !req.parseAsVideo &&
+        !req.mediaSourceId)
+    ) ||
+    !(
+      !req.proxy?.trim() ||
+      classifyMediaUrl(uri) === 'video-page' ||
+      (req.parseAsVideo && deps.allowManualPageExtraction)
+    )
+  )
+    return null
+  const forcePageExtraction =
+    classifyMediaUrl(uri) === 'unknown' &&
+    !req.mediaSourceId &&
+    deps.allowManualPageExtraction === true &&
+    req.parseAsVideo === true &&
+    (opts.source ?? 'user') === 'user'
+  let taskProxy: string | undefined
+  if (req.proxy?.trim()) {
+    const endpoint = normalizeProxyUrl(req.proxy.trim())
+    if (
+      endpoint?.protocol !== 'http:' ||
+      endpoint.username ||
+      endpoint.password ||
+      !appliedProxySnapshot ||
+      appliedProxySnapshot.noProxy
+    )
+      throw new AppError(
+        ErrorCode.TaskCreateFailed,
+        'errors.task.create.mediaTaskProxyUnsupported'
+      )
+    taskProxy = endpoint.href
+  }
+  const resolution =
+    forcePageExtraction || taskProxy || req.mediaHeight || req.mediaSourceId
+      ? await deps.resolveMedia(uri, undefined, {
+          ...(forcePageExtraction ? { forcePageExtraction: true } : {}),
+          ...(req.mediaSourceId
+            ? { sourceId: req.mediaSourceId }
+            : req.mediaHeight
+              ? { exactHeight: req.mediaHeight }
+              : {}),
+          ...(taskProxy ? { taskProxy } : {}),
+        })
+      : await deps.resolveMedia(uri)
+  if (
+    !resolution &&
+    (req.mediaSourceId || req.mediaHeight || forcePageExtraction)
+  )
+    throw new AppError(
+      ErrorCode.TaskCreateFailed,
+      'settings.integration.media.pipelineUnavailable'
+    )
+  return { uri, resolution, ...(taskProxy ? { taskProxy } : {}) }
 }
 
 /**
@@ -316,6 +409,7 @@ async function createAdmittedTask(
 ): Promise<TaskCreateSuccessResult> {
   const parsed = taskCreateRequestSchema.safeParse(rawRequest)
   if (parsed.success && parsed.data.type === 'http') {
+    const req = parsed.data
     // Snapshot and clean credentials before any await or task side effect.
     // Existing idempotent receipts are resolved before reaching this admission.
     if (opts.cookies !== undefined)
@@ -335,27 +429,35 @@ async function createAdmittedTask(
     const preparedDir = deps.prepareSaveDir
       ? await deps.prepareSaveDir(requestedDir)
       : requestedDir
-    return withBtOutputAdmission(preparedDir, () =>
-      policy
-        ? policy.runWithSnapshot((snapshot, lease) =>
-            handleCreateTaskUnderAdmission(
-              rawRequest,
-              deps,
-              opts,
-              snapshot,
-              lease.assertCurrent,
-              preparedDir
-            )
-          )
-        : handleCreateTaskUnderAdmission(
-            rawRequest,
-            deps,
-            opts,
-            null,
-            undefined,
-            preparedDir
-          )
-    )
+    const createHttpTask = async (
+      snapshot: AppliedDownloadProxySnapshot,
+      assertCurrent?: () => void
+    ) => {
+      // Chỉ resolver mạng chạy ngoài output lock; lease proxy vẫn bao trọn preflight và commit.
+      const mediaResolution = await prepareMediaResolution(
+        req,
+        deps,
+        opts,
+        snapshot
+      )
+      return withBtOutputAdmission(preparedDir, () => {
+        assertCurrent?.()
+        return handleCreateTaskUnderAdmission(
+          rawRequest,
+          deps,
+          opts,
+          snapshot,
+          assertCurrent,
+          preparedDir,
+          mediaResolution
+        )
+      })
+    }
+    return policy
+      ? policy.runWithSnapshot((snapshot, lease) =>
+          createHttpTask(snapshot, lease.assertCurrent)
+        )
+      : createHttpTask(null)
   }
   if (!parsed.success || parsed.data.type !== 'bt') {
     return handleCreateTaskUnderAdmission(rawRequest, deps, opts)
@@ -406,7 +508,8 @@ async function handleCreateTaskUnderAdmission(
   opts: AdmittedCreateOptions = {},
   appliedProxySnapshot?: AppliedDownloadProxySnapshot,
   assertAppliedProxyCurrent?: () => void,
-  preparedSaveDir?: string
+  preparedSaveDir?: string,
+  preparedMediaResolution?: PreparedMediaResolution | null
 ): Promise<TaskCreateSuccessResult> {
   const parsed = taskCreateRequestSchema.safeParse(rawRequest)
   if (!parsed.success) {
@@ -803,47 +906,58 @@ async function handleCreateTaskUnderAdmission(
       params.filename = `${finalName}${INCOMPLETE_SUFFIX}`
     }
 
-    // Resolve desktop playback pages before the HTTP hooks. A direct media
-    // stream continues through those hooks; a mux pair goes to the coordinator.
-    // All mirrors must identify the same bytes. Resolving just the first
-    // would mix a media stream with the other, unmodified mirror URLs.
-    const uri = params.uris.length === 1 ? params.uris[0] : undefined
-    // Browser submissions already passed through the bridge’s origin-specific resolver.
-    if (uri && deps.resolveMedia && opts.source !== 'bridge') {
-      const kind = classifyMediaUrl(uri)
-      const forcePageExtraction =
-        kind === 'unknown' &&
-        deps.allowManualPageExtraction === true &&
-        req.parseAsVideo === true &&
-        (opts.source ?? 'user') === 'user'
-      if (kind === 'video-page' || forcePageExtraction) {
-        let taskProxy: string | undefined
-        if (req.proxy?.trim()) {
-          // aria2 speaks plain HTTP to task proxies, and yt-dlp cannot safely
-          // accept credentials on its command line or mirror aria2 bypass rules.
-          const endpoint = normalizeProxyUrl(req.proxy.trim())
-          if (
-            endpoint?.protocol !== 'http:' ||
-            endpoint.username ||
-            endpoint.password ||
-            !appliedProxySnapshot ||
-            appliedProxySnapshot.noProxy
-          ) {
+    // Null đã chuẩn bị khác với undefined, tránh gọi resolver lần nữa khi nó decline.
+    const mediaResolution =
+      preparedMediaResolution === undefined
+        ? await prepareMediaResolution(req, deps, opts, appliedProxySnapshot)
+        : preparedMediaResolution
+    if (mediaResolution) {
+      const { uri } = mediaResolution
+      {
+        const { resolution, taskProxy } = mediaResolution
+        if (resolution?.kind === 'hls') {
+          if (!deps.dispatchHls)
             throw new AppError(
-              ErrorCode.TaskCreateFailed,
-              'errors.task.create.mediaTaskProxyUnsupported'
+              ErrorCode.EngineFeatureUnavailable,
+              'settings.integration.media.pipelineUnavailable'
             )
+          const resolved = resolution
+
+          const titleBase = req.filename?.trim()
+            ? desiredName
+            : sanitizeFilename(resolved.title ?? '').trim()
+          const hlsFinalName = await deps.finalNamePicker.pick(
+            effectiveSaveDir,
+            ensureMediaExtension(
+              titleBase || desiredName,
+              resolved.container,
+              true
+            )
+          )
+          assertAppliedProxyCurrent?.()
+          deps.assertEngineReady?.()
+          const result = await deps.dispatchHls({
+            retrySource:
+              parseHlsRetrySource({
+                version: 1,
+                url: uri,
+                exactHeight: req.mediaHeight,
+                sourceId: req.mediaSourceId,
+              }) ?? undefined,
+            taskId,
+            ...(waiting ? { createdAt: waiting.createdAt } : {}),
+            saveDir: effectiveSaveDir,
+            finalName: hlsFinalName,
+            sourceMeta: opts.sourceMeta ?? null,
+            receipt: opts.receipt,
+            resolved,
+          })
+          return {
+            outcome: 'created',
+            gid: result.taskId,
+            taskId: result.taskId,
           }
-          taskProxy = endpoint.href
         }
-        const resolution =
-          forcePageExtraction || taskProxy || req.mediaHeight
-            ? await deps.resolveMedia(uri, undefined, {
-                ...(forcePageExtraction ? { forcePageExtraction: true } : {}),
-                ...(req.mediaHeight ? { exactHeight: req.mediaHeight } : {}),
-                ...(taskProxy ? { taskProxy } : {}),
-              })
-            : await deps.resolveMedia(uri)
         if (resolution?.kind === 'unavailable') {
           throw new AppError(ErrorCode.TaskCreateFailed, resolution.message)
         }
@@ -950,6 +1064,8 @@ async function handleCreateTaskUnderAdmission(
             sourceMeta: null,
             receipt: opts.receipt,
           }
+          assertAppliedProxyCurrent?.()
+          deps.assertEngineReady?.()
           const muxDispatchResult = await dispatchMux(adaptedMux)
           return {
             outcome: 'created',

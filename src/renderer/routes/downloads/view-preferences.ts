@@ -80,6 +80,7 @@ export type InspectorTab =
   | 'overview'
   | 'files'
   | 'pieces'
+  | 'connections'
   | 'peers'
   | 'trackers'
   | 'activity'

@@ -7,6 +7,7 @@ import type {
 import {
   type SegmentAria2,
   SegmentDownloader,
+  type SegmentDownloadSlots,
 } from '@core/download/segment-downloader'
 import type { SegmentPlan } from '@core/media/segment-plan'
 import { Events } from '@shared/protocol/events'
@@ -59,6 +60,7 @@ function makeDownloaderFake(opts?: {
   fileReports?: SegmentFileProgress[]
   /** Active segment gids this stream reports (Bug B). */
   activeGids?: string[]
+  connections?: ReturnType<SegmentDownloader['getConnections']>
   error?: Error
 }) {
   const cancelFn = vi.fn(async () => {})
@@ -105,8 +107,15 @@ function makeDownloaderFake(opts?: {
   return {
     run: runFn,
     cancel: cancelFn,
+    pause: vi.fn(async (controlGid: (gid: string) => Promise<void>) => {
+      await Promise.all((opts?.activeGids ?? []).map((gid) => controlGid(gid)))
+    }),
+    resume: vi.fn(async (controlGid: (gid: string) => Promise<void>) => {
+      await Promise.all((opts?.activeGids ?? []).map((gid) => controlGid(gid)))
+    }),
     getActiveGids: () => opts?.activeGids ?? [],
     getActiveGidCount: () => (opts?.activeGids ?? []).length,
+    getConnections: () => opts?.connections ?? [],
     _rejectRun: () =>
       rejectRun?.call(null, new Error('SegmentDownloader: cancelled')),
   }
@@ -270,6 +279,242 @@ describe('MediaTaskCoordinator.start', () => {
   })
   afterEach(() => {
     vi.restoreAllMocks()
+  })
+
+  it('retries a failed HLS task with the same identity and output reservation', async () => {
+    const first = makeDownloaderFake({
+      error: new Error('segment unavailable'),
+    })
+    const second = makeDownloaderFake()
+    const makeDownloader = vi
+      .fn()
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second)
+    const { deps, taskManager } = makeDeps({ makeDownloader })
+    const coordinator = new MediaTaskCoordinator(deps)
+    await expect(
+      coordinator.start({
+        ...baseJob(),
+        kind: 'hls',
+        saveDir: path.resolve('retry-save'),
+      })
+    ).rejects.toThrow('segment unavailable')
+    const failed = structuredClone(taskManager.getById('stable-task-id')!)
+    expect(failed.status).toBe(TaskStatus.Error)
+    expect(coordinator.canRetry(failed.id)).toBe(true)
+    const retry = coordinator.retry(failed.id)
+    expect(coordinator.retry(failed.id)).toBe(retry)
+    await expect(retry).resolves.toEqual({ taskId: failed.id })
+    await vi.waitFor(() =>
+      expect(taskManager.getById(failed.id)?.status).toBe(TaskStatus.Completed)
+    )
+    await coordinator.stopAndDrain()
+    const task = taskManager.getById(failed.id)!
+    expect(taskManager.getAll()).toHaveLength(1)
+    expect(task).toMatchObject({
+      id: failed.id,
+      createdAt: failed.createdAt,
+      finalName: failed.finalName,
+      finalPath: failed.finalPath,
+      status: TaskStatus.Completed,
+    })
+    expect(deps.pickName).not.toHaveBeenCalled()
+    expect(deps.mediaMetaStore.reset).toHaveBeenCalledOnce()
+  })
+
+  it('does not offer HLS Retry after cancellation, removal or missing context', async () => {
+    const { deps, taskManager } = makeDeps({
+      makeDownloader: () =>
+        makeDownloaderFake({
+          error: new Error('offline'),
+        }) as unknown as SegmentDownloader,
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    await expect(
+      coordinator.start({ ...baseJob(), kind: 'hls' })
+    ).rejects.toThrow('offline')
+    const task = taskManager.getById('stable-task-id')!
+    task.status = TaskStatus.Removed
+    expect(coordinator.canRetry(task.id)).toBe(false)
+    await expect(coordinator.retry(task.id)).rejects.toThrow('unavailable')
+    await expect(coordinator.retry('missing')).rejects.toThrow('unavailable')
+  })
+
+  it('rejects an expired retained HLS input without starting another transfer', async () => {
+    const makeDownloader = vi.fn(
+      () =>
+        makeDownloaderFake({
+          error: new Error('offline'),
+        }) as unknown as SegmentDownloader
+    )
+    const { deps } = makeDeps({ makeDownloader })
+    const coordinator = new MediaTaskCoordinator(deps)
+    await expect(
+      coordinator.start({
+        ...baseJob(),
+        kind: 'hls',
+        requestPolicy: {
+          hostPermissions: ['https://cdn/*'],
+          expiresAt: Date.now() + 60000,
+        },
+      })
+    ).rejects.toThrow('offline')
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120000)
+    await expect(coordinator.retry('stable-task-id')).rejects.toThrow('expired')
+    expect(makeDownloader).toHaveBeenCalledOnce()
+    expect(deps.mediaMetaStore.reset).not.toHaveBeenCalled()
+  })
+
+  it('combines live video and audio segments with distinct stable identities and drops finished runtime state', async () => {
+    const videoConnections: ReturnType<SegmentDownloader['getConnections']> = [
+      {
+        id: '0',
+        index: 0,
+        kind: 'segment',
+        status: 'downloading',
+        downloadedBytes: 25,
+        totalBytes: 100,
+        downloadSpeed: 50,
+        attempt: 1,
+      },
+    ]
+    const audioConnections: ReturnType<SegmentDownloader['getConnections']> = [
+      {
+        ...videoConnections[0],
+        status: 'queued',
+        downloadedBytes: 0,
+        totalBytes: null,
+        downloadSpeed: null,
+        attempt: 0,
+      },
+    ]
+    const { deps } = makeDeps({
+      makeDownloader: (dir) =>
+        makeDownloaderFake({
+          hang: true,
+          connections: dir.endsWith('audio')
+            ? audioConnections
+            : videoConnections,
+        }) as unknown as SegmentDownloader,
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    expect(coordinator.getTaskConnections('missing')).toBeNull()
+    const { taskId } = await coordinator.submit({
+      ...baseJob(),
+      kind: 'mux',
+      audio: videoOnlyPlan(),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    const snapshot = coordinator.getTaskConnections(taskId)
+    expect(snapshot).toEqual([
+      { ...videoConnections[0], id: 'video:0', stream: 'video' },
+      { ...audioConnections[0], id: 'audio:0', stream: 'audio' },
+    ])
+    videoConnections[0].status = 'retrying'
+    videoConnections[0].downloadedBytes = 0
+    videoConnections[0].downloadSpeed = 0
+    expect(coordinator.getTaskConnections(taskId)?.[0]).toMatchObject({
+      id: 'video:0',
+      status: 'retrying',
+      downloadedBytes: 0,
+      downloadSpeed: 0,
+    })
+    expect(snapshot?.[0].status).toBe('downloading')
+    await coordinator.cancel(taskId)
+    await coordinator.stopAndDrain()
+    expect(coordinator.getTaskConnections(taskId)).toBeNull()
+  })
+
+  it('shares the saved HLS cap across tracks and reads the current value again on resume', async () => {
+    let limit = 7
+    const pools: Array<SegmentDownloadSlots | undefined> = []
+    const fakes: ReturnType<typeof makeDownloaderFake>[] = []
+    const { deps } = makeDeps({
+      getHlsMaxConcurrentSegments: () => limit,
+      makeDownloader: (_dir, slots) => {
+        pools.push(slots)
+        const fake = makeDownloaderFake({ hang: true })
+        fakes.push(fake)
+        return fake as unknown as SegmentDownloader
+      },
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    const { taskId } = await coordinator.submit({
+      ...baseJob(),
+      kind: 'hls',
+      audio: videoOnlyPlan(),
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(pools).toHaveLength(2)
+    expect(pools[0]).toBe(pools[1])
+    expect(pools[0]?.limit).toBe(7)
+    await coordinator.pause(taskId, async () => {})
+    limit = 2
+    await coordinator.resume(taskId, async () => {})
+    expect(pools[0]?.limit).toBe(2)
+    expect(fakes.every((fake) => fake.resume.mock.calls.length === 1)).toBe(
+      true
+    )
+    await coordinator.cancel(taskId)
+    await coordinator.stopAndDrain()
+  })
+
+  it('reads the current setting for each new HLS task while keeping other media kinds unchanged', async () => {
+    let limit = 4
+    const pools: Array<SegmentDownloadSlots | undefined> = []
+    const { deps } = makeDeps({
+      getHlsMaxConcurrentSegments: () => limit,
+      makeDownloader: (_dir, slots) => {
+        pools.push(slots)
+        return makeDownloaderFake() as unknown as SegmentDownloader
+      },
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    for (const kind of ['hls', 'hls', 'dash', 'mux'] as const) {
+      await coordinator.start({ ...baseJob(), kind })
+      limit++
+    }
+    expect(pools.map((pool) => pool?.limit)).toEqual([
+      4,
+      5,
+      undefined,
+      undefined,
+    ])
+  })
+
+  it('routes media controls through the scheduler and forwards its request policy', async () => {
+    const downloader = makeDownloaderFake({
+      hang: true,
+      activeGids: ['segment'],
+    })
+    const { deps } = makeDeps({
+      makeDownloader: () => downloader as unknown as SegmentDownloader,
+    })
+    const coordinator = new MediaTaskCoordinator(deps)
+    const policy = { hostPermissions: ['https://cdn/*'] }
+    const taskProxy = 'http://proxy.example:8080'
+    const { taskId } = await coordinator.submit({
+      ...baseJob(),
+      taskProxy,
+      requestPolicy: policy,
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    const pause = vi.fn(async () => {})
+    const resume = vi.fn(async () => {})
+    expect(await coordinator.pause(taskId, pause)).toBe(true)
+    expect(await coordinator.resume(taskId, resume)).toBe(true)
+    expect(pause).toHaveBeenCalledWith('segment')
+    expect(resume).toHaveBeenCalledWith('segment')
+    expect(downloader.run).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.any(Function),
+      expect.any(Function),
+      taskProxy,
+      policy
+    )
+    await coordinator.cancel(taskId)
+    await coordinator.stopAndDrain()
   })
 
   it.each(['hls', 'dash', 'mux'] as const)(

@@ -1,13 +1,13 @@
 import path from 'node:path'
 import type { SegmentPlan } from '@core/media/segment-plan'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type {
   PollScheduler,
   SegmentAria2,
   SegmentFileProgress,
   SegmentProgress,
 } from './segment-downloader'
-import { SegmentDownloader } from './segment-downloader'
+import { SegmentDownloader, SegmentDownloadSlots } from './segment-downloader'
 
 // A poll scheduler that swallows the callback: polls NEVER auto-fire. Tests
 // that don't exercise byte polling use this so no real timer is created and
@@ -42,8 +42,10 @@ interface FakeAddUriCall {
     dir: string
     out: string
     header?: string[]
+    taskProxy?: string
     'max-tries'?: number
     'retry-wait'?: number
+    'max-http-redirect'?: number
   }
 }
 
@@ -59,7 +61,12 @@ function makeFakeAria2(opts?: {
   const removeDownloadResultCalls: string[] = []
   const bytes = new Map<
     string,
-    { completedLength: number; totalLength: number }
+    {
+      completedLength: number
+      totalLength: number
+      downloadSpeed?: number
+      status?: string
+    }
   >()
   let completeCb: ((gid: string) => void) | null = null
   let errorCb: ((gid: string) => void) | null = null
@@ -103,8 +110,16 @@ function makeFakeAria2(opts?: {
       return removeDownloadResultCalls
     },
     /** Set the byte counts aria2 would report for a gid on the next poll. */
-    setBytes(gid: string, completedLength: number, totalLength: number) {
-      bytes.set(gid, { completedLength, totalLength })
+    setBytes(
+      gid: string,
+      completedLength: number,
+      totalLength: number,
+      downloadSpeed?: number
+    ) {
+      bytes.set(gid, { completedLength, totalLength, downloadSpeed })
+    },
+    setStatus(gid: string, status: string) {
+      bytes.set(gid, { completedLength: 100, totalLength: 100, status })
     },
     fireComplete(gid: string) {
       if (!completeCb) throw new Error('onComplete callback not registered')
@@ -147,6 +162,658 @@ const TMP = '/tmp/test-seg'
 // ---------------------------------------------------------------------------
 
 describe('SegmentDownloader', () => {
+  it('recovers seven missed completions among 148 fully downloaded segments', async () => {
+    const fake = makeFakeAria2()
+    const clock = makeManualScheduler()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      concurrency: 148,
+      pollScheduler: clock.scheduler,
+    })
+    const updates: SegmentProgress[] = []
+    const files: SegmentFileProgress[] = []
+    const run = downloader.run(
+      makePlan({
+        segments: Array.from({ length: 148 }, (_, i) => ({
+          url: `https://cdn/${i}`,
+        })),
+      }),
+      {},
+      (p) => updates.push(p),
+      (p) => files.push(p)
+    )
+    const outcome = run.catch(() => null)
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      for (let i = 1; i <= 148; i++) {
+        fake.setStatus(`gid${i}`, 'complete')
+        if (i > 7) fake.fireComplete(`gid${i}`)
+      }
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(updates.at(-1)?.completedParts).toBe(141)
+      await clock.tick()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(updates.at(-1)).toMatchObject({
+        completedParts: 148,
+        totalParts: 148,
+        fraction: 1,
+        downloadedBytes: 14800,
+      })
+      fake.fireComplete('gid1')
+      expect(fake.removeDownloadResultCalls).toHaveLength(148)
+      expect(files.filter((p) => p.completed)).toHaveLength(148)
+      expect((await run).partPaths).toHaveLength(148)
+    } finally {
+      await downloader.cancel()
+      await outcome
+    }
+  })
+
+  it('recovers a completion notification received before addUri resolves', async () => {
+    const fake = makeFakeAria2({
+      addUriDelay: async (gid) => {
+        fake.setStatus(gid, 'complete')
+        fake.fireComplete(gid)
+      },
+    })
+    const clock = makeManualScheduler()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: clock.scheduler,
+    })
+    const run = downloader.run(
+      makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+      {},
+      () => {}
+    )
+    const outcome = run.catch(() => null)
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      await clock.tick()
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(downloader.getActiveGids()).toEqual([])
+      expect(fake.removeDownloadResultCalls).toEqual(['gid1'])
+      expect((await run).partPaths).toHaveLength(1)
+    } finally {
+      await downloader.cancel()
+      await outcome
+    }
+  })
+
+  it.each(['error', 'removed'])(
+    'retries a missed %s notification and rejects after bounded attempts',
+    async (status) => {
+      const fake = makeFakeAria2()
+      const clock = makeManualScheduler()
+      const downloader = new SegmentDownloader({
+        aria2: fake.aria2,
+        tmpDir: TMP,
+        pollScheduler: clock.scheduler,
+      })
+      const run = downloader.run(
+        makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+        {},
+        () => {}
+      )
+      const outcome = run.catch((error) => error)
+      try {
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          await new Promise((resolve) => setImmediate(resolve))
+          expect(fake.addUriCalls).toHaveLength(attempt)
+          fake.setStatus(`gid${attempt}`, status)
+          await clock.tick()
+        }
+        await new Promise((resolve) => setImmediate(resolve))
+        expect(fake.removeDownloadResultCalls).toHaveLength(4)
+        await expect(outcome).resolves.toMatchObject({
+          message: expect.stringContaining('failed permanently'),
+        })
+      } finally {
+        await downloader.cancel()
+        await outcome
+      }
+    }
+  )
+
+  it('pauses a segment that completed without notification and finishes after resume', async () => {
+    const fake = makeFakeAria2()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: neverSchedule,
+    })
+    const run = downloader.run(
+      makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+      {},
+      () => {}
+    )
+    const outcome = run.catch(() => null)
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      fake.setStatus('gid1', 'complete')
+      await expect(
+        downloader.pause(async () => {
+          throw new Error('cannot be paused now')
+        })
+      ).resolves.toBeUndefined()
+      expect(downloader.getActiveGids()).toEqual([])
+      const resume = vi.fn(async () => {})
+      await downloader.resume(resume)
+      expect(resume).not.toHaveBeenCalled()
+      expect((await run).partPaths).toHaveLength(1)
+    } finally {
+      await downloader.cancel()
+      await outcome
+    }
+  })
+
+  it('surfaces an unrecoverable pause failure instead of leaving the run frozen', async () => {
+    const fake = makeFakeAria2()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: neverSchedule,
+    })
+    const run = downloader.run(
+      makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+      {},
+      () => {}
+    )
+    const outcome = run.catch((error) => error)
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      fake.setStatus('gid1', 'active')
+      const error = new Error('engine disconnected')
+      await expect(
+        downloader.pause(async () => {
+          throw error
+        })
+      ).rejects.toBe(error)
+      const settled = vi.fn()
+      void outcome.then(settled)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(settled).toHaveBeenCalledWith(error)
+    } finally {
+      await downloader.cancel()
+      await outcome
+    }
+  })
+
+  it('exposes real segment snapshots without extra queries and reflects pause and resume', async () => {
+    const fake = makeFakeAria2()
+    const clock = makeManualScheduler()
+    const tellStatus = vi.spyOn(fake.aria2, 'tellStatus')
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      concurrency: 1,
+      pollScheduler: clock.scheduler,
+    })
+    const run = downloader.run(
+      makePlan({
+        init: { url: 'https://cdn/init?token=private' },
+        segments: [
+          { url: 'https://cdn/1', byteRange: { offset: 0, length: 200 } },
+        ],
+      }),
+      { Cookie: 'private' },
+      () => {}
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(downloader.getConnections()).toEqual([
+      {
+        id: '0',
+        index: 0,
+        kind: 'init',
+        status: 'downloading',
+        downloadedBytes: 0,
+        totalBytes: null,
+        downloadSpeed: null,
+        attempt: 1,
+      },
+      {
+        id: '1',
+        index: 1,
+        kind: 'segment',
+        status: 'queued',
+        downloadedBytes: 0,
+        totalBytes: 200,
+        downloadSpeed: null,
+        attempt: 0,
+      },
+    ])
+    expect(tellStatus).not.toHaveBeenCalled()
+
+    fake.setBytes('gid1', 25, 100, 0)
+    await clock.tick()
+    expect(downloader.getConnections()[0]).toMatchObject({
+      downloadedBytes: 25,
+      totalBytes: 100,
+      downloadSpeed: 0,
+    })
+    fake.setBytes('gid1', 50, 100, 64)
+    await clock.tick()
+    const snapshot = downloader.getConnections()
+    expect(snapshot[0].downloadSpeed).toBe(64)
+    snapshot[0].downloadedBytes = 999
+    expect(downloader.getConnections()[0].downloadedBytes).toBe(50)
+    expect(tellStatus).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(snapshot)).not.toContain('private')
+
+    await downloader.pause(async () => {})
+    await clock.tick()
+    expect(
+      downloader.getConnections().map((connection) => connection.status)
+    ).toEqual(['paused', 'paused'])
+    expect(downloader.getConnections()[0].downloadSpeed).toBe(0)
+    await downloader.resume(async () => {})
+    expect(downloader.getConnections()[0]).toMatchObject({
+      status: 'downloading',
+      downloadedBytes: 50,
+      downloadSpeed: null,
+      attempt: 1,
+    })
+    fake.fireComplete('gid1')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(downloader.getConnections()[0]).toMatchObject({
+      status: 'completed',
+      downloadedBytes: 100,
+      totalBytes: 100,
+      downloadSpeed: 0,
+    })
+    expect(downloader.getConnections()[1]).toMatchObject({
+      status: 'downloading',
+      attempt: 1,
+    })
+    fake.fireComplete('gid2')
+    await run
+  })
+
+  it('keeps segment identity across retries, resets stale rates and exposes exhausted failures', async () => {
+    const fake = makeFakeAria2()
+    const clock = makeManualScheduler()
+    const purge = Promise.withResolvers<void>()
+    vi.spyOn(fake.aria2, 'removeDownloadResult').mockImplementationOnce(
+      () => purge.promise
+    )
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: clock.scheduler,
+    })
+    const run = downloader
+      .run(makePlan({ segments: [{ url: 'https://cdn/1' }] }), {}, () => {})
+      .catch((error: Error) => error)
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.setBytes('gid1', 40, 100, 50)
+    await clock.tick()
+    fake.fireError('gid1')
+    expect(downloader.getConnections()[0]).toMatchObject({
+      id: '0',
+      status: 'retrying',
+      downloadedBytes: 0,
+      downloadSpeed: 0,
+      attempt: 1,
+    })
+    purge.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(downloader.getConnections()[0]).toMatchObject({
+      id: '0',
+      status: 'downloading',
+      downloadedBytes: 0,
+      downloadSpeed: null,
+      attempt: 2,
+    })
+    fake.setBytes('gid2', 10, 100, 12)
+    await clock.tick()
+    expect(downloader.getConnections()[0].downloadSpeed).toBe(12)
+    fake.fireError('gid2')
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.fireError('gid3')
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.fireError('gid4')
+    expect(await run).toBeInstanceOf(Error)
+    expect(downloader.getConnections()[0]).toMatchObject({
+      id: '0',
+      status: 'error',
+      downloadedBytes: 0,
+      downloadSpeed: 0,
+      attempt: 4,
+    })
+    await downloader.cancel()
+    expect(downloader.getConnections()).toEqual([])
+  })
+
+  it('shares a task segment cap across video and audio without starving either track', async () => {
+    const slots = new SegmentDownloadSlots(3)
+    const video = makeFakeAria2()
+    const audio = makeFakeAria2()
+    const clients = [video, audio]
+    const downloaders = clients.map(
+      (fake, index) =>
+        new SegmentDownloader({
+          aria2: fake.aria2,
+          tmpDir: `${TMP}/${index}`,
+          slots,
+          pollScheduler: neverSchedule,
+        })
+    )
+    const plan = makePlan({
+      segments: Array.from({ length: 5 }, (_, index) => ({
+        url: `https://cdn/${index}`,
+      })),
+    })
+    const runs = downloaders.map((downloader) =>
+      downloader.run(plan, {}, () => {})
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(
+      downloaders.reduce(
+        (sum, downloader) => sum + downloader.getActiveGidCount(),
+        0
+      )
+    ).toBe(3)
+    video.fireComplete(downloaders[0]!.getActiveGids()[0]!)
+    await new Promise((resolve) => setImmediate(resolve))
+    video.fireComplete(downloaders[0]!.getActiveGids()[0]!)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(audio.addUriCalls.length).toBeGreaterThan(0)
+    for (let round = 0; round < 10; round++) {
+      expect(
+        downloaders.reduce(
+          (sum, downloader) => sum + downloader.getActiveGidCount(),
+          0
+        )
+      ).toBeLessThanOrEqual(3)
+      for (const [index, downloader] of downloaders.entries()) {
+        for (const gid of downloader.getActiveGids())
+          clients[index]!.fireComplete(gid)
+      }
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    expect(
+      (await Promise.all(runs)).map((result) => result.partPaths.length)
+    ).toEqual([5, 5])
+  })
+
+  it('resumes only the reduced shared limit and drains waiting paused segments', async () => {
+    const slots = new SegmentDownloadSlots(2)
+    const fake = makeFakeAria2()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      slots,
+      pollScheduler: neverSchedule,
+    })
+    const run = downloader.run(
+      makePlan({
+        segments: [0, 1, 2].map((index) => ({ url: `https://cdn/${index}` })),
+      }),
+      {},
+      () => {}
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    await downloader.pause(async () => {})
+    slots.setLimit(1)
+    const resume = vi.fn(async (_gid: string) => {})
+    await downloader.resume(resume)
+    expect(resume).toHaveBeenCalledTimes(1)
+    fake.fireComplete(resume.mock.calls[0]![0])
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(resume).toHaveBeenCalledTimes(2)
+    expect(fake.addUriCalls).toHaveLength(2)
+    fake.fireComplete(resume.mock.calls[1]![0])
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(fake.addUriCalls).toHaveLength(3)
+    fake.fireComplete('gid3')
+    expect((await run).partPaths).toHaveLength(3)
+  })
+
+  it('cancels a stream waiting for shared slots and returns its slots to another stream', async () => {
+    const slots = new SegmentDownloadSlots(1)
+    const first = makeFakeAria2()
+    const second = makeFakeAria2()
+    const make = (fake: ReturnType<typeof makeFakeAria2>) =>
+      new SegmentDownloader({
+        aria2: fake.aria2,
+        tmpDir: TMP,
+        slots,
+        pollScheduler: neverSchedule,
+      })
+    const a = make(first)
+    const b = make(second)
+    const plan = makePlan({ segments: [{ url: 'https://cdn/1' }] })
+    const runA = a.run(plan, {}, () => {})
+    const rejectedA = expect(runA).rejects.toThrow('cancelled')
+    const runB = b.run(plan, {}, () => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(second.addUriCalls).toHaveLength(0)
+    await a.cancel()
+    await rejectedA
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(second.addUriCalls).toHaveLength(1)
+    second.fireComplete('gid1')
+    await runB
+    const c = make(first)
+    const d = make(second)
+    const rejectedC = expect(c.run(plan, {}, () => {})).rejects.toThrow(
+      'cancelled'
+    )
+    const rejectedD = expect(d.run(plan, {}, () => {})).rejects.toThrow(
+      'cancelled'
+    )
+    await Promise.all([c.cancel(), d.cancel()])
+    await Promise.all([rejectedC, rejectedD])
+  })
+  it('keeps task proxy and engine speed while enforcing plugin host permissions and redirects', async () => {
+    const fake = makeFakeAria2()
+    const manual = makeManualScheduler()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      concurrency: 1,
+      pollScheduler: manual.scheduler,
+    })
+    const reports: SegmentProgress[] = []
+    const taskProxy = 'http://proxy.example:8080'
+    const policy = { hostPermissions: ['https://allowed.example/*'] }
+    const run = downloader.run(
+      makePlan({
+        segments: [
+          { url: 'https://allowed.example/part' },
+          { url: 'https://denied.example/part' },
+        ],
+      }),
+      {},
+      (progress) => reports.push(progress),
+      undefined,
+      taskProxy,
+      policy
+    )
+    const rejected = expect(run).rejects.toMatchObject({
+      code: 'invalid-payload',
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(fake.addUriCalls).toHaveLength(1)
+    expect(fake.addUriCalls[0]).toMatchObject({
+      uris: ['https://allowed.example/part'],
+      opts: { taskProxy, 'max-http-redirect': 0, 'max-tries': 1 },
+    })
+    fake.setBytes('gid1', 100, 1000, 500)
+    await manual.tick()
+    expect(reports.at(-1)).toMatchObject({
+      downloadSpeed: 500,
+      downloadedBytes: 100,
+    })
+    fake.fireComplete('gid1')
+    await rejected
+    expect(fake.addUriCalls).toHaveLength(1)
+    await downloader.cancel()
+  })
+
+  it('serializes resume behind a pause waiting for an addUri result', async () => {
+    const added = Promise.withResolvers<void>()
+    const fake = makeFakeAria2({
+      addUriDelay: (gid) =>
+        gid === 'gid1' ? added.promise : Promise.resolve(),
+    })
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      concurrency: 1,
+      pollScheduler: neverSchedule,
+    })
+    const run = downloader.run(
+      makePlan({
+        segments: [{ url: 'https://cdn/1' }, { url: 'https://cdn/2' }],
+      }),
+      {},
+      () => {}
+    )
+    const controls: string[] = []
+    const paused = downloader.pause(async (gid) => {
+      controls.push(`pause:${gid}`)
+    })
+    const resumed = downloader.resume(async (gid) => {
+      controls.push(`resume:${gid}`)
+    })
+    await Promise.resolve()
+    expect(controls).toEqual([])
+    added.resolve()
+    await Promise.all([paused, resumed])
+    expect(controls).toEqual(['pause:gid1', 'resume:gid1'])
+    fake.fireComplete('gid1')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(fake.addUriCalls).toHaveLength(2)
+    fake.fireComplete('gid2')
+    await run
+  })
+
+  it('drains cancellation while a pause is waiting for an addUri result', async () => {
+    const added = Promise.withResolvers<void>()
+    const fake = makeFakeAria2({ addUriDelay: () => added.promise })
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: neverSchedule,
+    })
+    const run = downloader.run(
+      makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+      {},
+      () => {}
+    )
+    const rejected = expect(run).rejects.toThrow('cancelled')
+    const pauseGid = vi.fn(async () => {})
+    const paused = downloader.pause(pauseGid)
+    const cancelled = downloader.cancel()
+    added.resolve()
+    await Promise.all([paused, cancelled, rejected])
+    expect(fake.forceRemoveCalls).toEqual([{ gid: 'gid1' }])
+    expect(pauseGid).not.toHaveBeenCalled()
+  })
+
+  it('pauses pending adds and blocks queue and retry work until resume', async () => {
+    const added = Promise.withResolvers<void>()
+    const fake = makeFakeAria2({
+      addUriDelay: (gid) =>
+        gid === 'gid1' ? added.promise : Promise.resolve(),
+    })
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      concurrency: 1,
+      pollScheduler: neverSchedule,
+    })
+    const run = downloader.run(
+      makePlan({
+        segments: [{ url: 'https://cdn/1' }, { url: 'https://cdn/2' }],
+      }),
+      {},
+      () => {}
+    )
+    const pauseGid = vi.fn(async () => {})
+    const paused = downloader.pause(pauseGid)
+    added.resolve()
+    await paused
+    expect(pauseGid).toHaveBeenCalledExactlyOnceWith('gid1')
+    fake.fireError('gid1')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(fake.addUriCalls).toHaveLength(1)
+    await downloader.resume(async () => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(fake.addUriCalls).toHaveLength(2)
+    fake.fireComplete('gid2')
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.fireComplete('gid3')
+    await run
+  })
+
+  it('rejects expired plugin retries before another engine request and disables redirects', async () => {
+    const fake = makeFakeAria2()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: neverSchedule,
+    })
+    const policy = {
+      hostPermissions: ['https://cdn/*'],
+      expiresAt: Date.now() + 60_000,
+    }
+    const run = downloader.run(
+      makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+      {},
+      () => {},
+      undefined,
+      undefined,
+      policy
+    )
+    const rejected = expect(run).rejects.toMatchObject({ code: 'auth-expired' })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(fake.addUriCalls[0].opts).toMatchObject({
+      'max-tries': 1,
+      'max-http-redirect': 0,
+    })
+    policy.expiresAt = 1
+    fake.fireError('gid1')
+    await rejected
+    expect(fake.addUriCalls).toHaveLength(1)
+    await downloader.cancel()
+  })
+
+  it('rejects resume after expiry without unpausing the engine', async () => {
+    const fake = makeFakeAria2()
+    const downloader = new SegmentDownloader({
+      aria2: fake.aria2,
+      tmpDir: TMP,
+      pollScheduler: neverSchedule,
+    })
+    const policy = {
+      hostPermissions: ['https://cdn/*'],
+      expiresAt: Date.now() + 60_000,
+    }
+    const run = downloader.run(
+      makePlan({ segments: [{ url: 'https://cdn/1' }] }),
+      {},
+      () => {},
+      undefined,
+      undefined,
+      policy
+    )
+    const rejected = expect(run).rejects.toMatchObject({ code: 'auth-expired' })
+    await new Promise((resolve) => setImmediate(resolve))
+    await downloader.pause(async () => {})
+    policy.expiresAt = 1
+    const resume = vi.fn(async () => {})
+    await expect(downloader.resume(resume)).rejects.toMatchObject({
+      code: 'auth-expired',
+    })
+    await rejected
+    expect(resume).not.toHaveBeenCalled()
+    await downloader.cancel()
+  })
+
   it('counts init and active fractions, rolls back retries and keeps totals unknown until every size is known', async () => {
     const fake = makeFakeAria2()
     const clock = makeManualScheduler()

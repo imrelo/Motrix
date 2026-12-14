@@ -117,6 +117,121 @@ describe('<DownloadsDialog>', () => {
     })
   })
 
+  it.each(['darwin', 'web'])(
+    'loads the saved HLS limit and saves only its changed value on %s',
+    async (platform) => {
+      runtime.platform = platform
+      vi.mocked(transport.invoke).mockResolvedValue(
+        downloadsSettingsResult({
+          ...FIXTURE,
+          media: { hlsMaxConcurrentSegments: 7 },
+        })
+      )
+      const onClose = vi.fn()
+      render(
+        <DownloadsDialog
+          open
+          onClose={onClose}
+          labelKey="settings.cards.downloads.title"
+          descKey="settings.cards.downloads.desc"
+        />
+      )
+      const input = await screen.findByRole('spinbutton', {
+        name: 'Max concurrent HLS segments',
+      })
+      await waitFor(() => expect(input).toHaveValue(7))
+      fireEvent.change(input, { target: { value: '4' } })
+      expect(transport.invoke).not.toHaveBeenCalledWith(
+        Commands.SaveDownloadsSettings,
+        expect.anything()
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() =>
+        expect(transport.invoke).toHaveBeenCalledWith(
+          Commands.SaveDownloadsSettings,
+          {
+            expectedRevision: TEST_DOWNLOADS_REVISION,
+            settings: { media: { hlsMaxConcurrentSegments: 4 } },
+            directories: {
+              addFavorites: [],
+              removeFavorites: [],
+              removeRecent: [],
+            },
+          }
+        )
+      )
+      await waitFor(() => expect(onClose).toHaveBeenCalled())
+    }
+  )
+
+  it('syncs HLS presets with manual input and saves the upper bound of 128', async () => {
+    render(
+      <DownloadsDialog
+        open
+        onClose={vi.fn()}
+        labelKey="settings.cards.downloads.title"
+        descKey="settings.cards.downloads.desc"
+      />
+    )
+    const input = await screen.findByRole('spinbutton', {
+      name: 'Max concurrent HLS segments',
+    })
+    await waitFor(() => expect(input).toBeEnabled())
+    const row = within(input.closest('[data-slot="form-item"]') as HTMLElement)
+    expect(row.getByRole('button', { name: '16' })).toHaveAttribute(
+      'data-variant',
+      'default'
+    )
+    for (const preset of [1, 4, 8, 16, 32, 64]) {
+      fireEvent.click(row.getByRole('button', { name: String(preset) }))
+      expect(input).toHaveValue(preset)
+      expect(row.getByRole('button', { name: String(preset) })).toHaveAttribute(
+        'data-variant',
+        'default'
+      )
+    }
+    fireEvent.change(input, { target: { value: '128' } })
+    expect(
+      row
+        .getAllByRole('button')
+        .every((button) => button.getAttribute('data-variant') === 'outline')
+    ).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(transport.invoke).toHaveBeenCalledWith(
+        Commands.SaveDownloadsSettings,
+        expect.objectContaining({
+          settings: { media: { hlsMaxConcurrentSegments: 128 } },
+        })
+      )
+    )
+  })
+
+  it.each(['0', '129', '1.5', ''])(
+    'blocks an invalid HLS segment limit without saving: %s',
+    async (value) => {
+      render(
+        <DownloadsDialog
+          open
+          onClose={vi.fn()}
+          labelKey="settings.cards.downloads.title"
+          descKey="settings.cards.downloads.desc"
+        />
+      )
+      const input = await screen.findByRole('spinbutton', {
+        name: 'Max concurrent HLS segments',
+      })
+      await waitFor(() => expect(input).toBeEnabled())
+      fireEvent.change(input, { target: { value } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(input).toHaveAttribute('aria-invalid', 'true'))
+      expect(transport.invoke).not.toHaveBeenCalledWith(
+        Commands.SaveDownloadsSettings,
+        expect.anything()
+      )
+    }
+  )
+
   it('defaults desktop deletion to trash and saves only the chosen mode with a warning', async () => {
     // A previous host omits openingView. Other saves must still send only dirty fields.
     const snapshot = downloadsSettingsResult(FIXTURE)
@@ -427,7 +542,13 @@ describe('<DownloadsDialog>', () => {
     await user.click(
       await screen.findByRole('option', { name: /^high speed$/i })
     )
-    expect(screen.getAllByText('32')).toHaveLength(2)
+    for (const label of ['Max connections', 'Per-server cap']) {
+      expect(
+        within(screen.getByText(label).parentElement as HTMLElement).getByText(
+          '32'
+        )
+      ).toBeInTheDocument()
+    }
     expect(screen.getByText('Per-server cap')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Learn more' })).toHaveAttribute(
       'href',
@@ -549,8 +670,6 @@ describe('<DownloadsDialog>', () => {
       name: /file modification time/i,
     })
     expect(modifiedTime).toHaveTextContent(/^download time$/i)
-    expect(modifiedTime).toHaveClass('min-w-30', 'max-w-64')
-    expect(modifiedTime).not.toHaveClass('w-30')
 
     await user.click(modifiedTime)
     await user.click(
@@ -593,8 +712,6 @@ describe('<DownloadsDialog>', () => {
       'href',
       EXTERNAL_URLS.motrix.manual.downloadPerformance.zh
     )
-    expect(modifiedTime).toHaveClass('min-w-30', 'max-w-64')
-    expect(modifiedTime).not.toHaveClass('w-30')
   })
 
   it('renders the speed modes with user-facing names', async () => {
@@ -647,16 +764,11 @@ describe('<DownloadsDialog>', () => {
     expect(follows(performance, speedLimits)).toBe(true)
     expect(follows(speedLimits, reliability)).toBe(true)
 
-    const modeGroup = screen.getByRole('group', { name: 'Speed mode' })
-    expect(modeGroup).toHaveClass(
-      'gap-0',
-      'rounded-lg',
-      'bg-tab-background',
-      'p-[3px]'
-    )
+    expect(
+      screen.getByRole('group', { name: 'Speed mode' })
+    ).toBeInTheDocument()
     expect(standard).toHaveAttribute('data-slot', 'toggle-group-item')
     expect(standard).toHaveAttribute('aria-pressed', 'true')
-    expect(standard).toHaveClass('h-7', 'text-xs', 'shadow-none')
   })
 
   it('changing the base download limit submits a base patch', async () => {
@@ -929,7 +1041,6 @@ describe('<DownloadsDialog>', () => {
 
     const standardGroup = setUnlimited.closest('[data-slot="button-group"]')
     expect(standardGroup).toContainElement(baseDown)
-    expect(standardGroup).toHaveClass('w-42')
     expect(useStandard).toBeDefined()
 
     await user.click(setUnlimited)

@@ -5,6 +5,7 @@ export const ytdlpMaxHeightSchema = z.literal([2160, 1080, 720]).nullable()
 export type YtdlpMaxHeight = z.infer<typeof ytdlpMaxHeightSchema>
 
 export const mediaSettingsSchema = z.object({
+  hlsMaxConcurrentSegments: z.number().int().min(1).max(128).catch(16),
   ffmpegBinaryPath: z.string().catch(''),
   ffmpegStagingMB: z.number().int().min(256).max(65536).catch(4096),
   ffmpegOpTimeoutSec: z.number().int().min(60).max(3600).catch(1800),
@@ -21,6 +22,18 @@ export const mediaSettingsSchema = z.object({
   ytdlpFormat: z.string().catch(''),
   ytdlpMaxHeight: ytdlpMaxHeightSchema.catch(null),
 })
+
+// 兼容旧版快照，保留两个新增媒体选择字段的可选性
+export type MediaSettings = Omit<
+  z.infer<typeof mediaSettingsSchema>,
+  | 'selectBeforeDownload'
+  | 'autoDownloadAfterSelectionTimeout'
+  | 'hlsMaxConcurrentSegments'
+> & {
+  selectBeforeDownload?: boolean
+  autoDownloadAfterSelectionTimeout?: boolean
+  hlsMaxConcurrentSegments?: number
+}
 
 export const DEFAULT_MEDIA_SETTINGS = mediaSettingsSchema.parse({})
 

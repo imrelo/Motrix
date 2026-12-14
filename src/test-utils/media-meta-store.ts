@@ -3,6 +3,9 @@ import { vi } from 'vitest'
 
 export function makeMediaMetaStoreStub() {
   return {
+    reset: vi.fn<NonNullable<MediaMetaStore['reset']>>(
+      async (id) => `/metadata/media/${id}/files.json`
+    ),
     persist: vi.fn<MediaMetaStore['persist']>(
       async (id) => `/metadata/media/${id}/files.json`
     ),

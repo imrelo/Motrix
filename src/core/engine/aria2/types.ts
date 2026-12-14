@@ -1,3 +1,5 @@
+import { z } from 'zod'
+
 // ─── aria2 RPC raw response types ──────────────────────────────
 // All numeric values are strings (aria2 JSON-RPC convention).
 // These types are internal to engine/aria2/ — never import from
@@ -56,6 +58,21 @@ export interface Aria2RawUri {
   uri: string
   status: 'used' | 'waiting'
 }
+
+export const Aria2RawServersSchema = z.array(
+  z.object({
+    index: z.string(),
+    servers: z.array(
+      z.object({
+        uri: z.string(),
+        currentUri: z.string(),
+        downloadSpeed: z.unknown().optional(),
+      })
+    ),
+  })
+)
+
+export type Aria2RawServerFile = z.infer<typeof Aria2RawServersSchema>[number]
 
 export interface Aria2RawBtInfo {
   announceList: string[][]

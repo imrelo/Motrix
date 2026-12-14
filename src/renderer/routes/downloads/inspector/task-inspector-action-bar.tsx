@@ -107,7 +107,7 @@ function OpenTaskFileButton({ task }: { task: DownloadTask }) {
     if (opening) return
     setOpening(true)
     try {
-      await openTaskFile(task.id, t)
+      await openTaskFile(task, t)
     } finally {
       setOpening(false)
     }
@@ -254,13 +254,13 @@ export function TaskInspectorActionBar({
       )}
       {actions.retryCount > 0 && (
         <CountedButton
-          label={t('panel.downloads.action.retry')}
+          label={t('common.retry')}
           total={actions.total}
           count={actions.retryCount}
           tooltipSingle={
             alt && actions.total === 1
               ? t('panel.downloads.action.retryWithDialog')
-              : t('panel.downloads.action.retry')
+              : t('common.retry')
           }
           tooltipBatch={t('panel.downloads.action.retryTooltipBatch', {
             n: actions.retryCount,

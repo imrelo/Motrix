@@ -14,6 +14,7 @@ import type {
   MediaResolver,
 } from '@core/media/ytdlp/media-resolver'
 import { parseQualityHint } from '@core/media/ytdlp/quality-hint'
+import type { ResolvedHls } from '@core/plugin/resolve-to-hls'
 import type { MediaTaskCoordinator } from '@core/task/media-task-coordinator'
 import { admitHttpSource } from '@core/task/source-admission'
 import type { TaskManager } from '@core/task/task-manager'
@@ -25,6 +26,7 @@ import {
 import { classifyMediaUrl, isYouTubeUrl } from '@shared/lib/media-url'
 import { clientKey } from '@shared/protocol/bridge'
 import { Events } from '@shared/protocol/events'
+import { parseHlsRetrySource } from '@shared/schemas/hls-retry-source'
 import type { DownloadTask } from '@shared/types/task'
 import type { TaskActivityRecorder } from '@shared/types/task-activity'
 import type { BridgeErrorCode } from './errors'
@@ -138,6 +140,7 @@ export interface BridgeReceiverDeps {
    * Defaults to the startup path for shells/tests without dynamic resolution.
    */
   resolveFfmpegBinaryPath?: () => Promise<string | null>
+  getHlsMaxConcurrentSegments?: () => number | undefined
   taskManager: TaskManager
   activityRecorder: TaskActivityRecorder
   /** Coalesced / immediate TaskUpdated publication (TaskUpdatePublisher),
@@ -288,6 +291,7 @@ export class BridgeReceiver {
           publishTaskUpdate: deps.publishTaskUpdate,
           publishTaskUpdateNow: deps.publishTaskUpdateNow,
           resolveFfmpegBinaryPath,
+          getHlsMaxConcurrentSegments: deps.getHlsMaxConcurrentSegments,
           pickName: deps.pickName,
           persist: deps.persistTask,
           persistTaskWithOccurrence: deps.persistTaskWithOccurrence,
@@ -300,11 +304,13 @@ export class BridgeReceiver {
         }).coordinator
       this.coordinator = coordinator
       const resolvedFetchManifest = deps.fetchManifest ?? fetchManifest
-      this.hlsDash = new HlsDashPipeline({
-        fetchManifest: resolvedFetchManifest,
-        coordinator,
-        assertFfmpegAvailable,
-      })
+      this.hlsDash =
+        deps.sharedMedia?.hls ??
+        new HlsDashPipeline({
+          fetchManifest: resolvedFetchManifest,
+          coordinator,
+          assertFfmpegAvailable,
+        })
       this.mux = new MuxPipeline({ coordinator, assertFfmpegAvailable })
     }
   }
@@ -324,6 +330,24 @@ export class BridgeReceiver {
   async isMuxAvailable(): Promise<boolean> {
     if (!this.mux) return false
     return this.mux.isAvailable()
+  }
+
+  get hlsPipeline(): HlsDashPipeline | undefined {
+    return this.hlsDash
+  }
+
+  pauseMedia(
+    taskId: string,
+    pauseGid: (gid: string) => Promise<void>
+  ): Promise<boolean> {
+    return this.coordinator?.pause(taskId, pauseGid) ?? Promise.resolve(false)
+  }
+
+  resumeMedia(
+    taskId: string,
+    resumeGid: (gid: string) => Promise<void>
+  ): Promise<boolean> {
+    return this.coordinator?.resume(taskId, resumeGid) ?? Promise.resolve(false)
   }
 
   /**
@@ -406,6 +430,28 @@ export class BridgeReceiver {
     adapted: Awaited<ReturnType<SubmitDownloadAdapter['adapt']>>,
     params: DownloadSubmitParams
   ): Promise<{ taskId: string }> {
+    if (adapted.kind === 'hls' && this.deps.resolveMedia) {
+      const cookies =
+        serializeCookieHeader(
+          params.selection.kind === 'hls'
+            ? params.selection.primary.cookies
+            : []
+        ) || undefined
+      const resolved = await this.deps.resolveMedia(
+        adapted.manifestUrl,
+        cookies,
+        { sourceKind: 'hls' }
+      )
+      if (resolved?.kind === 'unavailable')
+        throw makeMdxpError(
+          ErrorCodes.CapabilityNotSupported,
+          resolved.message,
+          { retryable: true }
+        )
+      if (resolved?.kind === 'hls')
+        return this.dispatchResolvedHls(adapted, resolved)
+    }
+
     // Submit-path pre-resolve: if the adapted result is a direct download and
     // a resolveMedia factory is wired (bootstrap only), call it. On a non-null
     // mux pair the direct submit is transparently re-routed to MuxPipeline.
@@ -455,6 +501,8 @@ export class BridgeReceiver {
             ? { pageIntent: true }
             : undefined
       )
+      if (resolved?.kind === 'hls')
+        return this.dispatchResolvedHls(adapted, resolved)
       if (resolved?.kind === 'unavailable') {
         // Extensions recognize this rejection as occurring before task creation.
         throw makeMdxpError(
@@ -548,6 +596,48 @@ export class BridgeReceiver {
       return this.mux.dispatch(adapted)
     }
     return this.direct.dispatch(adapted)
+  }
+
+  private async dispatchResolvedHls(
+    adapted: Extract<
+      Awaited<ReturnType<SubmitDownloadAdapter['adapt']>>,
+      { kind: 'direct' | 'hls' }
+    >,
+    resolved: ResolvedHls
+  ): Promise<{ taskId: string }> {
+    if (!this.hlsDash)
+      throw new BridgeReceiverError(
+        'unsupported-kind',
+        'HLS pipeline is unavailable'
+      )
+    const titleBase = resolved.title
+      ? sanitizeFilename(resolved.title).trim()
+      : ''
+    const finalName = titleBase
+      ? await this.deps.pickName(
+          adapted.saveDir,
+          ensureMediaExtension(titleBase, resolved.container)
+        )
+      : adapted.finalName
+    const retryHeight =
+      adapted.kind === 'direct'
+        ? parseQualityHint(adapted.sourceMeta.qualityLabel)?.height
+        : undefined
+    return this.hlsDash.dispatchResolved({
+      retrySource:
+        parseHlsRetrySource({
+          version: 1,
+          url:
+            adapted.kind === 'hls' ? adapted.manifestUrl : adapted.primaryUrl,
+          ...(adapted.kind === 'hls' ? { sourceKind: 'hls' } : {}),
+          ...(retryHeight ? { exactHeight: retryHeight } : {}),
+        }) ?? undefined,
+      taskId: adapted.taskId,
+      saveDir: adapted.saveDir,
+      finalName,
+      sourceMeta: adapted.sourceMeta,
+      resolved,
+    })
   }
 
   /**

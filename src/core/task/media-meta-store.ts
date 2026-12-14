@@ -35,6 +35,7 @@ export interface MediaMetadataInput {
 }
 
 export interface MediaMetaStore {
+  reset?(taskId: string, input: MediaMetadataInput): Promise<string>
   persist(taskId: string, input: MediaMetadataInput): Promise<string>
   read(metaPath: string): Promise<TaskFile[] | null>
   update(
@@ -64,6 +65,15 @@ export class MediaMetaStoreImpl implements MediaMetaStore {
   private readonly active = new Map<string, ActiveMetadata>()
 
   constructor(private readonly baseDir: string) {}
+
+  async reset(taskId: string, input: MediaMetadataInput): Promise<string> {
+    if (!/^[a-zA-Z0-9_-]+$/.test(taskId))
+      throw new Error('Invalid media task id')
+    const metaPath = path.resolve(this.baseDir, taskId, 'files.json')
+    await this.release(metaPath)
+    await this.remove(metaPath)
+    return this.persist(taskId, input)
+  }
 
   async persist(taskId: string, input: MediaMetadataInput): Promise<string> {
     if (!/^[a-zA-Z0-9_-]+$/.test(taskId))

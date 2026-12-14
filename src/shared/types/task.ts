@@ -84,6 +84,7 @@ export interface DownloadTask {
   progress: number
   /** Fixed-size media phase snapshot; detailed files live outside SQLite. */
   mediaProgress?: MediaProgressSnapshot
+  hlsRetryAvailable?: boolean
   totalBytes: number
   downloadedBytes: number
   downloadSpeed: number

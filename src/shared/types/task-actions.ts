@@ -2,6 +2,7 @@ import {
   isUriOnlyDirectReplay,
   parseDirectReplayRecipe,
 } from '@shared/schemas/direct-replay-recipe'
+import { parseHlsRetrySource } from '@shared/schemas/hls-retry-source'
 import { legacyBtActivationSchema } from '@shared/schemas/legacy-bt-activation'
 import { legacyHttpActivationSchema } from '@shared/schemas/legacy-http-activation'
 import { legacyTaskMetadataSchema } from '@shared/schemas/legacy-import'
@@ -237,6 +238,7 @@ export function canRetryMagnetMetadata(t: DownloadTask): boolean {
 }
 
 export type TaskRetryKind =
+  | 'hls-retry'
   | 'torrent-readd'
   | 'direct-readd'
   | 'magnet-metadata'
@@ -282,6 +284,16 @@ export function getTaskRetryKind(t: DownloadTask): TaskRetryKind | null {
     }
   }
   if (canRetryMagnetMetadata(t)) return 'magnet-metadata'
+  if (
+    t.kind === TaskKind.Hls &&
+    t.status === TaskStatus.Error &&
+    t.transitionPhase === TransitionPhase.Idle &&
+    (t.hlsRetryAvailable ||
+      t.instances.some((instance) =>
+        parseHlsRetrySource(instance.payload.hlsRetrySource)
+      ))
+  )
+    return 'hls-retry'
   return null
 }
 

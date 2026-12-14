@@ -4,6 +4,7 @@ import { MiddleEllipsis } from '@renderer/components/desktop-kit/middle-ellipsis
 import type { SelectionStore } from '@renderer/components/desktop-kit/selection/types'
 import {
   ActivityIcon,
+  ConnectionsIcon,
   DiskIcon,
   FilesIcon,
   InfoIcon,
@@ -32,7 +33,7 @@ import { transport } from '@renderer/lib/transport'
 import { hasHostFileActions } from '@renderer/platform/nas'
 import { formatNativePath } from '@shared/lib/path-display'
 import type { DownloadTask } from '@shared/types/task'
-import { TaskType } from '@shared/types/task'
+import { TaskKind, TaskType } from '@shared/types/task'
 import {
   canInspectPieces,
   isLegacyImportInactive,
@@ -41,6 +42,7 @@ import { useCallback, useLayoutEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ActivityTab } from './inspector/activity-tab'
 import { canRevealTaskFolder } from './inspector/can-reveal-task-folder'
+import { ConnectionsTab } from './inspector/connections-tab'
 import { FilesTab } from './inspector/files-tab'
 import { MultiSelectionSummary } from './inspector/multi-selection-summary'
 import { OverviewTab } from './inspector/overview-tab'
@@ -82,6 +84,12 @@ export function TaskInspectorDrawer({
   )
   const isBt = single?.type === TaskType.Bt || single?.type === TaskType.Magnet
   const showPieces = single !== null && canInspectPieces(single)
+  const showConnections =
+    single !== null &&
+    !isBt &&
+    (single.kind === TaskKind.Hls ||
+      single.kind === TaskKind.Mux ||
+      [TaskType.Http, TaskType.Ftp, TaskType.Metalink].includes(single.type))
   const subtab = useDownloadsView((s) => s.inspectorTab)
   const setSubtab = useDownloadsView((s) => s.setInspectorTab)
   const activitySnapshotCache = useMemo(
@@ -103,6 +111,7 @@ export function TaskInspectorDrawer({
   }, [onDismiss])
   const activeSubtab =
     (subtab === 'pieces' && !showPieces) ||
+    (subtab === 'connections' && !showConnections) ||
     ((subtab === 'peers' || subtab === 'trackers') && !isBt)
       ? 'overview'
       : subtab
@@ -209,6 +218,18 @@ export function TaskInspectorDrawer({
                         <PiecesIcon className="size-3.5" />
                       </TabsTrigger>
                     )}
+                    {showConnections && (
+                      <TabsTrigger
+                        value="connections"
+                        className="text-xs px-5"
+                        aria-label={t(
+                          'panel.downloads.inspector.tab.connections'
+                        )}
+                        title={t('panel.downloads.inspector.tab.connections')}
+                      >
+                        <ConnectionsIcon className="size-3.5" />
+                      </TabsTrigger>
+                    )}
                     {isBt && (
                       <TabsTrigger
                         value="peers"
@@ -264,6 +285,13 @@ export function TaskInspectorDrawer({
                   {isBt && (
                     <TabsContent value="peers" className="min-h-0">
                       <PeersTab task={single} />
+                    </TabsContent>
+                  )}
+                  {showConnections && (
+                    <TabsContent value="connections" className="min-h-0">
+                      {open && activeSubtab === 'connections' && (
+                        <ConnectionsTab key={single.id} task={single} />
+                      )}
                     </TabsContent>
                   )}
                   {isBt && (

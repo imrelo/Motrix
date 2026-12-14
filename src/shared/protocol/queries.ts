@@ -62,6 +62,7 @@ export const Queries = {
   GetTaskFiles: 'query:getTaskFiles',
   GetTaskPieces: 'query:getTaskPieces',
   GetTaskPeers: 'query:getTaskPeers',
+  GetTaskConnections: 'query:getTaskConnections',
   GetEngineTaskOptions: 'query:getEngineTaskOptions',
   GetEngineStatus: 'query:getEngineStatus',
   GetEngineDiagnostics: 'query:getEngineDiagnostics',

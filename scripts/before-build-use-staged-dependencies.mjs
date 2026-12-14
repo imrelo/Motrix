@@ -1,19 +1,30 @@
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
 /**
- * The Electron package stager has already resolved, filtered, and copied the
- * complete target dependency closure. Returning false tells electron-builder
- * not to rebuild or independently recollect dependencies from the workspace
- * root, which would bypass that reviewed staging boundary.
+ * Stage đã chuẩn bị dependency closure. Chỉ dùng stage có manifest hợp lệ;
+ * trả false để electron-builder không tự thu thập hoặc rebuild dependencies.
  */
 export default async function useStagedDependencies(context) {
   const expectedAppDir = path.resolve(context.appDir)
+  const stage = JSON.parse(
+    await readFile(
+      path.join(expectedAppDir, '.motrix-package-stage.json'),
+      'utf8'
+    )
+  )
+  const manifest = JSON.parse(
+    await readFile(path.join(expectedAppDir, 'package.json'), 'utf8')
+  )
   if (
-    path.basename(expectedAppDir) !== 'electron-app' ||
-    path.basename(path.dirname(expectedAppDir)) !== 'dist'
+    stage.schemaVersion !== 1 ||
+    stage.target?.platform !==
+      (context.platform?.nodeName ?? context.platform) ||
+    stage.target?.arch !== context.arch ||
+    stage.rootVersion !== manifest.version
   ) {
     throw new Error(
-      '[before-build-use-staged-dependencies] expected appDir to be dist/electron-app'
+      '[before-build-use-staged-dependencies] stage manifest does not match the build'
     )
   }
   return false

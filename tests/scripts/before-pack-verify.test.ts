@@ -1,8 +1,17 @@
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import useStagedDependencies from '../../scripts/before-build-use-staged-dependencies.mjs'
 import beforePack from '../../scripts/before-pack-verify.mjs'
 
 const X64_ARCH_ORDINAL = 1
@@ -151,6 +160,61 @@ describe('before-pack-verify', () => {
     await chmod(filePath, 0o755)
   }
 
+  it('validates the configured stage and effective package version', async () => {
+    await writeStage('win32')
+    await writeBinary(enginePath('win32'), 0o644, 'win32')
+    await writeBinary(hostPath('win32'), 0o644, 'win32')
+    await writeBinary(finalizePath('win32'), 0o644, 'win32')
+    const appDir = join(projectDir, 'release/stage')
+    await mkdir(dirname(appDir), { recursive: true })
+    await rename(join(projectDir, 'dist/electron-app'), appDir)
+    const stagePath = join(appDir, '.motrix-package-stage.json')
+    const stage = JSON.parse(await readFile(stagePath, 'utf8'))
+    stage.rootVersion = '1.2.3-hls.8'
+    await writeFile(stagePath, JSON.stringify(stage))
+    const buildContext = {
+      ...context('win32'),
+      packager: {
+        projectDir,
+        config: {
+          directories: { app: appDir },
+          extraMetadata: { version: stage.rootVersion },
+        },
+      },
+    }
+    await expect(beforePack(buildContext)).resolves.toBeUndefined()
+    await writeFile(join(projectDir, 'dist/main/index.cjs'), 'changed')
+    await expect(beforePack(buildContext)).rejects.toThrow('stage is stale')
+  })
+
+  it('requires matching stage metadata before skipping dependency rebuilds', async () => {
+    const appDir = join(projectDir, 'release/stage')
+    await mkdir(dirname(appDir), { recursive: true })
+    await rename(join(projectDir, 'dist/electron-app'), appDir)
+    await writeFile(
+      join(appDir, 'package.json'),
+      JSON.stringify({ version: '1.2.3' })
+    )
+    const buildContext = {
+      appDir,
+      platform: { nodeName: 'darwin' },
+      arch: 'x64',
+    }
+    await expect(useStagedDependencies(buildContext)).resolves.toBe(false)
+    await expect(
+      useStagedDependencies({ ...buildContext, arch: 'arm64' })
+    ).rejects.toThrow('stage manifest does not match the build')
+    await writeFile(
+      join(appDir, 'package.json'),
+      JSON.stringify({ version: '1.2.4' })
+    )
+    await expect(useStagedDependencies(buildContext)).rejects.toThrow(
+      'stage manifest does not match the build'
+    )
+    await rm(join(appDir, '.motrix-package-stage.json'))
+    await expect(useStagedDependencies(buildContext)).rejects.toThrow()
+  })
+
   it('rejects an empty native-host target directory', async () => {
     await writeBinary(enginePath())
     await mkdir(dirname(hostPath()), { recursive: true })
@@ -179,14 +243,18 @@ describe('before-pack-verify', () => {
     )
   })
 
-  it('rejects a Unix native-host without execute permission', async () => {
-    await writeBinary(enginePath())
-    await writeBinary(hostPath(), 0o644)
+  // Windows không áp dụng POSIX execute bits; các kiểm tra binary vẫn chạy.
+  it.skipIf(process.platform === 'win32')(
+    'rejects a Unix native-host without execute permission',
+    async () => {
+      await writeBinary(enginePath())
+      await writeBinary(hostPath(), 0o644)
 
-    await expect(beforePack(context())).rejects.toThrow(
-      /native-host binary is not executable/
-    )
-  })
+      await expect(beforePack(context())).rejects.toThrow(
+        /native-host binary is not executable/
+      )
+    }
+  )
 
   it('rejects a non-binary file even when it has execute permission', async () => {
     await writeBinary(enginePath())
@@ -208,14 +276,18 @@ describe('before-pack-verify', () => {
     )
   })
 
-  it('applies the same regular-file and permission checks to aria2', async () => {
-    await writeBinary(enginePath(), 0o644)
-    await writeBinary(hostPath())
+  // Test này chỉ kiểm tra execute bits Unix, không có ngữ nghĩa trên Windows.
+  it.skipIf(process.platform === 'win32')(
+    'applies the same regular-file and permission checks to aria2',
+    async () => {
+      await writeBinary(enginePath(), 0o644)
+      await writeBinary(hostPath())
 
-    await expect(beforePack(context())).rejects.toThrow(
-      /bundled aria2 engine is not executable/
-    )
-  })
+      await expect(beforePack(context())).rejects.toThrow(
+        /bundled aria2 engine is not executable/
+      )
+    }
+  )
 
   it('accepts concrete executable Unix binaries', async () => {
     await writeBinary(enginePath())

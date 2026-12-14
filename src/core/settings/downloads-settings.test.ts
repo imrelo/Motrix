@@ -1,23 +1,17 @@
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { manageTempDirs } from '@test-utils/temp-dir'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createSaveDownloadsSettingsHandler } from './downloads-settings'
 import { SettingsManager } from './settings-manager'
 
-const roots: string[] = []
+const tempDirs = manageTempDirs('motrix-downloads-')
 const empty = { addFavorites: [], removeFavorites: [], removeRecent: [] }
-afterEach(async () => {
+afterEach(() => {
   vi.restoreAllMocks()
-  await Promise.all(
-    roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
-  )
 })
 async function fixture() {
-  const root = await realpath(
-    await mkdtemp(path.join(tmpdir(), 'motrix-downloads-'))
-  )
-  roots.push(root)
+  const root = await tempDirs.createReal()
   const file = path.join(root, 'settings.json')
   const change = vi.fn()
   const manager = new SettingsManager(file, { onChange: change })
@@ -31,6 +25,31 @@ async function fixture() {
   return { root, file, change, manager, request }
 }
 describe('Downloads atomic settings save', () => {
+  it('preserves the existing HLS limit in Downloads and persists edits without changing sibling media settings', async () => {
+    const { manager, file, request } = await fixture()
+    await manager.update({
+      media: { hlsMaxConcurrentSegments: 7, ytdlpEnabled: true },
+    })
+    expect(
+      manager.getDownloadsSettingsSnapshot().settings.media
+        .hlsMaxConcurrentSegments
+    ).toBe(7)
+    const result = await createSaveDownloadsSettingsHandler(manager)({
+      ...request(),
+      settings: { media: { hlsMaxConcurrentSegments: 128 } },
+    })
+    expect(result).toMatchObject({
+      ok: true,
+      value: { settings: { media: { hlsMaxConcurrentSegments: 128 } } },
+    })
+    const restored = new SettingsManager(file)
+    await restored.load()
+    expect(restored.getMedia()).toMatchObject({
+      hlsMaxConcurrentSegments: 128,
+      ytdlpEnabled: true,
+    })
+  })
+
   it('persists independent unit preferences across reloads without changing byte limits', async () => {
     const { manager, file, request } = await fixture()
     const limits = structuredClone(manager.get().speedLimit)
@@ -182,6 +201,11 @@ describe('Downloads atomic settings save', () => {
     })
   })
   it.each([
+    { media: { hlsMaxConcurrentSegments: 0 } },
+    { media: { hlsMaxConcurrentSegments: 129 } },
+    { media: { hlsMaxConcurrentSegments: 1.5 } },
+    { media: { hlsMaxConcurrentSegments: undefined } },
+    { media: { ytdlpEnabled: true } },
     { engine: { split: undefined } },
     { speedLimit: { base: { download: undefined } } },
     { app: { runMode: 2 } },
