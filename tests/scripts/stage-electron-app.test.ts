@@ -1,8 +1,6 @@
 import { createHash } from 'node:crypto'
 import {
   chmod,
-  mkdir,
-  mkdtemp,
   readdir,
   readFile,
   rename,
@@ -11,8 +9,9 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
+import { nativeHeader, writeFixtureFile } from '@test-utils/package-fixtures'
+import { manageTempDirs } from '@test-utils/temp-dir'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { stageElectronApp } from '../../scripts/stage-electron-app.mjs'
 
@@ -21,24 +20,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return { ...actual, rename: vi.fn(actual.rename) }
 })
 
-const temporaryRoots: string[] = []
+const tempDirs = manageTempDirs('motrix-stage-test-')
 
 afterEach(async () => {
   vi.mocked(rename).mockReset()
-  await Promise.all(
-    temporaryRoots.splice(0).map((root) => rm(root, { recursive: true }))
-  )
 })
-
-async function writeFixtureFile(
-  root: string,
-  relativePath: string,
-  content = relativePath
-): Promise<void> {
-  const target = path.join(root, relativePath)
-  await mkdir(path.dirname(target), { recursive: true })
-  await writeFile(target, content)
-}
 
 async function writePackage(
   root: string,
@@ -80,29 +66,6 @@ function fixtureContract() {
       win32: { optional: [], required: [] },
     },
   }
-}
-
-function nativeHeader(platform: string, arch: string): Buffer {
-  if (platform === 'win32') {
-    const header = Buffer.alloc(72)
-    header.write('MZ')
-    header.writeUInt32LE(64, 0x3c)
-    header.set([0x50, 0x45, 0, 0], 64)
-    header.writeUInt16LE(arch === 'arm64' ? 0xaa64 : 0x8664, 68)
-    return header
-  }
-  if (platform === 'linux') {
-    const header = Buffer.alloc(20)
-    header.set([0x7f, 0x45, 0x4c, 0x46])
-    header[4] = 2
-    header[5] = 1
-    header.writeUInt16LE(arch === 'arm64' ? 183 : 62, 18)
-    return header
-  }
-  const header = Buffer.alloc(8)
-  header.set([0xcf, 0xfa, 0xed, 0xfe])
-  header.writeUInt32LE(arch === 'arm64' ? 0x0100000c : 0x01000007, 4)
-  return header
 }
 
 async function createNativeFixture(): Promise<string> {
@@ -190,8 +153,7 @@ function nativeContract() {
 }
 
 async function createFixture(): Promise<string> {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'motrix-stage-test-'))
-  temporaryRoots.push(root)
+  const root = await tempDirs.create()
 
   await writeFixtureFile(
     root,
@@ -358,10 +320,7 @@ describe('stageElectronApp', () => {
 
   it('requires an explicit output root before staging outside the repository', async () => {
     const root = await createFixture()
-    const outputRoot = await mkdtemp(
-      path.join(os.tmpdir(), 'motrix-stage-output-')
-    )
-    temporaryRoots.push(outputRoot)
+    const outputRoot = await tempDirs.create('motrix-stage-output-')
     const outputDir = path.join(outputRoot, 'stage')
     const options = {
       repoRoot: root,
@@ -384,10 +343,7 @@ describe('stageElectronApp', () => {
 
   it('rejects output root replacement and lexical escapes', async () => {
     const root = await createFixture()
-    const outputRoot = await mkdtemp(
-      path.join(os.tmpdir(), 'motrix-stage-output-')
-    )
-    temporaryRoots.push(outputRoot)
+    const outputRoot = await tempDirs.create('motrix-stage-output-')
     for (const outputDir of [
       outputRoot,
       path.join(outputRoot, '../outside/stage'),
@@ -409,13 +365,8 @@ describe('stageElectronApp', () => {
 
   it('rejects output parent junctions and symlink stage targets', async () => {
     const root = await createFixture()
-    const outputRoot = await mkdtemp(
-      path.join(os.tmpdir(), 'motrix-stage-output-')
-    )
-    const outside = await mkdtemp(
-      path.join(os.tmpdir(), 'motrix-stage-outside-')
-    )
-    temporaryRoots.push(outputRoot, outside)
+    const outputRoot = await tempDirs.create('motrix-stage-output-')
+    const outside = await tempDirs.create('motrix-stage-outside-')
     const link = path.join(outputRoot, 'linked')
     await symlink(
       outside,
@@ -603,10 +554,7 @@ describe('stageElectronApp', () => {
     ).rejects.toThrow('required dependency beta')
 
     const symlinkRoot = await createFixture()
-    const outside = await mkdtemp(
-      path.join(os.tmpdir(), 'motrix-stage-outside-')
-    )
-    temporaryRoots.push(outside)
+    const outside = await tempDirs.create('motrix-stage-outside-')
     await writeFixtureFile(outside, 'secret.txt', 'secret')
     await symlink(
       path.join(outside, 'secret.txt'),
@@ -643,24 +591,28 @@ describe('stageElectronApp', () => {
     ).rejects.toThrow('unsupported Electron package target')
   })
 
-  it('preserves executable source modes without emitting symlinks', async () => {
-    const root = await createFixture()
-    const executable = path.join(root, 'node_modules/alpha/tool')
-    await writeFixtureFile(root, 'node_modules/alpha/tool', '#!/bin/sh\n')
-    await chmod(executable, 0o755)
-    await stageElectronApp({
-      repoRoot: root,
-      platform: 'darwin',
-      arch: 'arm64',
-      strict: true,
-      contract: fixtureContract(),
-    })
+  // Windows không bảo toàn POSIX execute bits qua chmod/stat.
+  it.skipIf(process.platform === 'win32')(
+    'preserves executable source modes without emitting symlinks',
+    async () => {
+      const root = await createFixture()
+      const executable = path.join(root, 'node_modules/alpha/tool')
+      await writeFixtureFile(root, 'node_modules/alpha/tool', '#!/bin/sh\n')
+      await chmod(executable, 0o755)
+      await stageElectronApp({
+        repoRoot: root,
+        platform: 'darwin',
+        arch: 'arm64',
+        strict: true,
+        contract: fixtureContract(),
+      })
 
-    const copied = await stat(
-      path.join(root, 'dist/electron-app/node_modules/alpha/tool')
-    )
-    expect(copied.mode & 0o111).not.toBe(0)
-  })
+      const copied = await stat(
+        path.join(root, 'dist/electron-app/node_modules/alpha/tool')
+      )
+      expect(copied.mode & 0o111).not.toBe(0)
+    }
+  )
 
   it.each([
     ['darwin', 'arm64'],

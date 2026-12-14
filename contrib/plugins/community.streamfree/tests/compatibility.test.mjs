@@ -30,11 +30,18 @@ test('engine compatibility accepts the targeted HLS line and rejects incompatibl
     ['2.5.1', false],
     ['2.5.2-beta.1', false],
     ['2.5.2-hls.0', false],
-    ['2.5.2-hls.1', true],
-    ['2.5.2-hls.2', true],
-    ['2.5.2-hls.20+local.1', true],
+    ['2.5.2-hls.1', false],
+    ['2.5.2-hls.2', false],
+    ['2.5.2-hls.20+local.1', false],
     ['2.5.2', false],
     ['2.5.3-hls.1', false],
+    ['2.6.0-beta.1', false],
+    ['2.6.0-hls.0', false],
+    ['2.6.0-hls.1', true],
+    ['2.6.0-hls.2', true],
+    ['2.6.0-hls.20+local.1', true],
+    ['2.6.0', false],
+    ['2.6.1-hls.1', false],
   ]
   for (const [version, expected] of versions) {
     assert.equal(semverSatisfies(version, manifest.engines.motrix), expected, version)

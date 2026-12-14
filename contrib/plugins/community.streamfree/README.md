@@ -5,9 +5,10 @@ pages, Streamfree player URLs and captured Streamfree HLS URLs. Motrix owns segm
 downloads, progress, pause/resume and MP4 finalization. The plugin contains no media
 downloader or external helper.
 
-The source snapshot is plugin **0.1.10**. Its manifest targets
-`>=2.5.2-hls.1 <2.5.2`, the custom host line with plugin HLS handoff and preview APIs.
-It does not claim compatibility with stock stable Motrix 2.5.2. This subtree is
+The source snapshot is plugin **0.1.11**. Its manifest targets
+`>=2.6.0-hls.1 <2.6.0`, the custom host line with plugin HLS handoff and preview
+APIs. Plugin 0.1.10 targets the earlier 2.5.2-hls line; resolver behavior is unchanged.
+It does not claim compatibility with stock stable Motrix, including 2.6.0. This subtree is
 kept separately from host runtime code and is not installed or bundled by the
 Motrix application build.
 

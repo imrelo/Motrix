@@ -243,14 +243,18 @@ describe('before-pack-verify', () => {
     )
   })
 
-  it('rejects a Unix native-host without execute permission', async () => {
-    await writeBinary(enginePath())
-    await writeBinary(hostPath(), 0o644)
+  // Windows không áp dụng POSIX execute bits; các kiểm tra binary vẫn chạy.
+  it.skipIf(process.platform === 'win32')(
+    'rejects a Unix native-host without execute permission',
+    async () => {
+      await writeBinary(enginePath())
+      await writeBinary(hostPath(), 0o644)
 
-    await expect(beforePack(context())).rejects.toThrow(
-      /native-host binary is not executable/
-    )
-  })
+      await expect(beforePack(context())).rejects.toThrow(
+        /native-host binary is not executable/
+      )
+    }
+  )
 
   it('rejects a non-binary file even when it has execute permission', async () => {
     await writeBinary(enginePath())
@@ -272,14 +276,18 @@ describe('before-pack-verify', () => {
     )
   })
 
-  it('applies the same regular-file and permission checks to aria2', async () => {
-    await writeBinary(enginePath(), 0o644)
-    await writeBinary(hostPath())
+  // Test này chỉ kiểm tra execute bits Unix, không có ngữ nghĩa trên Windows.
+  it.skipIf(process.platform === 'win32')(
+    'applies the same regular-file and permission checks to aria2',
+    async () => {
+      await writeBinary(enginePath(), 0o644)
+      await writeBinary(hostPath())
 
-    await expect(beforePack(context())).rejects.toThrow(
-      /bundled aria2 engine is not executable/
-    )
-  })
+      await expect(beforePack(context())).rejects.toThrow(
+        /bundled aria2 engine is not executable/
+      )
+    }
+  )
 
   it('accepts concrete executable Unix binaries', async () => {
     await writeBinary(enginePath())

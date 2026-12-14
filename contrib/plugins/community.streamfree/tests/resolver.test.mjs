@@ -84,7 +84,7 @@ test('supported failures are surfaced rather than returned as a direct download'
 test('package contains native resolver only, with bounded origins and no downloader APIs', async () => {
   const manifest = JSON.parse(await readFile(new URL('../motrix-plugin.json', import.meta.url), 'utf8'))
   assert.deepEqual(manifest.permissions, ['http', 'storage'])
-  assert.equal(manifest.engines.motrix, '>=2.5.2-hls.1 <2.5.2')
+  assert.equal(manifest.engines.motrix, '>=2.6.0-hls.1 <2.6.0')
   assert.equal(manifest.hostPermissions.some(pattern => pattern.includes('*://*')), false)
   const source = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /ffmpeg|blob|mergeStreams|createDownload/)
