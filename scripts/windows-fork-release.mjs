@@ -16,6 +16,74 @@ import { pathToFileURL } from 'node:url'
 const RELEASE_VERSION =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-([a-z][a-z0-9-]*)\.([1-9]\d*)$/
 
+export async function resolveWindowsForkReleaseVersion({
+  packageVersion,
+  version,
+  repository,
+  token,
+  fetchImpl = fetch,
+}) {
+  if (version !== undefined && version !== '') return version
+  const stable = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(
+    packageVersion
+  )
+  if (!stable || stable[0] !== packageVersion) {
+    throw new Error(
+      'Automatic HLS version requires a stable source package version'
+    )
+  }
+  if (
+    typeof repository !== 'string' ||
+    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+    repository.includes('\n') ||
+    !token
+  ) {
+    throw new Error(
+      'Automatic HLS version requires a repository and GitHub token'
+    )
+  }
+  const prefix = `v${packageVersion}-hls.`
+  let revision = 0n
+  // Duyệt cả tag và release để không tái dùng revision đã được giữ chỗ.
+  for (const [route, field] of [
+    ['tags', 'name'],
+    ['releases', 'tag_name'],
+  ]) {
+    for (let page = 1; ; page += 1) {
+      const response = await fetchImpl(
+        `https://api.github.com/repos/${repository}/${route}?per_page=100&page=${page}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+          },
+        }
+      )
+      if (!response.ok) {
+        throw new Error(`Cannot list release ${route}: HTTP ${response.status}`)
+      }
+      const records = await response.json()
+      if (
+        !Array.isArray(records) ||
+        records.some((record) => !record || typeof record[field] !== 'string')
+      ) {
+        throw new Error(`Invalid GitHub ${route} response`)
+      }
+      for (const record of records) {
+        const tag = record[field]
+        if (!tag.startsWith(prefix)) continue
+        const suffix = tag.slice(prefix.length)
+        const match = /^[1-9]\d*$/.exec(suffix)
+        if (!match || match[0] !== suffix) continue
+        const existing = BigInt(suffix)
+        if (existing > revision) revision = existing
+      }
+      if (records.length < 100) break
+    }
+  }
+  return `${packageVersion}-hls.${revision + 1n}`
+}
+
 export function resolveWindowsForkMetadata({
   packageVersion,
   version,
@@ -315,13 +383,23 @@ async function main() {
   }
   if (mode === 'metadata' || mode === 'prepare') {
     const packageFile = process.env.PACKAGE_FILE || 'package.json'
+    const packageVersion = JSON.parse(
+      await readFile(packageFile, 'utf8')
+    ).version
+    if (mode === 'metadata') {
+      inputs.version = await resolveWindowsForkReleaseVersion({
+        packageVersion,
+        version: inputs.version,
+        repository: process.env.GITHUB_REPOSITORY,
+        token: process.env.GH_TOKEN,
+      })
+    }
     const metadata =
       mode === 'prepare'
         ? await prepareWindowsForkPackage(packageFile, inputs)
         : resolveWindowsForkMetadata({
             ...inputs,
-            packageVersion: JSON.parse(await readFile(packageFile, 'utf8'))
-              .version,
+            packageVersion,
           })
     if (process.env.GITHUB_OUTPUT) {
       await appendFile(

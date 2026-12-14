@@ -13,13 +13,14 @@ import { Platform } from 'app-builder-lib'
 import { getAppUpdatePublishConfiguration } from 'app-builder-lib/out/publish/PublishManager'
 import { validateConfiguration } from 'app-builder-lib/out/util/config/config'
 import { Arch, DebugLogger } from 'builder-util'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 // @ts-expect-error -- Script JavaScript không có khai báo TypeScript.
 import {
   bundleWindowsForkRelease,
   configureWindowsForkUpdates,
   prepareWindowsForkPackage,
   resolveWindowsForkMetadata,
+  resolveWindowsForkReleaseVersion,
   verifyWindowsForkBundle,
   verifyWindowsForkPackage,
   windowsForkPublishConfiguration,
@@ -54,6 +55,239 @@ afterEach(async () => {
       .splice(0)
       .map((directory) => rm(directory, { recursive: true, force: true }))
   )
+})
+
+describe('Windows fork automatic release version', () => {
+  const options = {
+    packageVersion: '2.5.2',
+    repository: 'imrelo/Motrix',
+    token: 'synthetic-token',
+  }
+
+  function githubPages(tags: unknown[][] = [[]], releases: unknown[][] = [[]]) {
+    return vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input)
+      expect(url.origin).toBe('https://api.github.com')
+      expect(url.searchParams.get('per_page')).toBe('100')
+      expect(new Headers(init?.headers).get('authorization')).toBe(
+        'Bearer synthetic-token'
+      )
+      const page = Number(url.searchParams.get('page'))
+      expect(Number.isInteger(page) && page >= 1).toBe(true)
+      const pages = url.pathname.endsWith('/tags') ? tags : releases
+      expect(url.pathname).toMatch(/^\/repos\/imrelo\/Motrix\/(tags|releases)$/)
+      return Response.json(pages[page - 1] ?? [])
+    })
+  }
+
+  it.each(['', undefined])(
+    'starts the first HLS revision when version is %s',
+    async (version) => {
+      const fetchImpl = githubPages()
+      await expect(
+        resolveWindowsForkReleaseVersion({ ...options, version, fetchImpl })
+      ).resolves.toBe('2.5.2-hls.1')
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  it('starts a new source base independently of older HLS tags and releases', async () => {
+    const fetchImpl = githubPages(
+      [[{ name: 'v2.5.1-hls.99' }, { name: 'v2.5.3-hls.7' }]],
+      [[{ tag_name: 'v2.5.1-hls.100', draft: false }]]
+    )
+    await expect(
+      resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+    ).resolves.toBe('2.5.2-hls.1')
+  })
+
+  it('increments numerically across tags and unpublished draft releases', async () => {
+    const fetchImpl = githubPages(
+      [[{ name: 'v2.5.2-hls.8' }, { name: 'v2.5.2-hls.2' }]],
+      [[{ tag_name: 'v2.5.2-hls.9', draft: true }]]
+    )
+    await expect(
+      resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+    ).resolves.toBe('2.5.2-hls.10')
+  })
+
+  it('retains integer precision when an existing revision exceeds safe numbers', async () => {
+    const fetchImpl = githubPages([[{ name: 'v2.5.2-hls.9007199254740993' }]])
+    await expect(
+      resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+    ).resolves.toBe('2.5.2-hls.9007199254740994')
+  })
+
+  it('ignores other channels and malformed revision names', async () => {
+    const names = [
+      'v2.5.2',
+      'v2.5.2-beta.100',
+      'v2.5.2-HLS.100',
+      '2.5.2-hls.100',
+      'v2.5.2-hls.0',
+      'v2.5.2-hls.01',
+      'v2.5.2-hls.-1',
+      'v2.5.2-hls.1.1',
+      'v2.5.2-hls.100+build',
+      'v2.5.2-hls.100\nINJECTED=true',
+    ]
+    const fetchImpl = githubPages(
+      [names.map((name) => ({ name }))],
+      [names.map((tag_name) => ({ tag_name, draft: true }))]
+    )
+    await expect(
+      resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+    ).resolves.toBe('2.5.2-hls.1')
+  })
+
+  it('reads every tags and releases page before choosing the revision', async () => {
+    const tags = Array.from({ length: 100 }, (_, index) => ({
+      name: `v2.5.1-hls.${index + 1}`,
+    }))
+    const releases = Array.from({ length: 100 }, (_, index) => ({
+      tag_name: `v2.5.1-hls.${index + 1}`,
+      draft: false,
+    }))
+    const fetchImpl = githubPages(
+      [tags, [{ name: 'v2.5.2-hls.10' }]],
+      [releases, [{ tag_name: 'v2.5.2-hls.11', draft: true }]]
+    )
+    await expect(
+      resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+    ).resolves.toBe('2.5.2-hls.12')
+    expect(
+      fetchImpl.mock.calls.map(([url]) => {
+        const request = new URL(url)
+        return `${request.pathname}?${request.searchParams.get('page')}`
+      })
+    ).toEqual(
+      expect.arrayContaining([
+        '/repos/imrelo/Motrix/tags?1',
+        '/repos/imrelo/Motrix/tags?2',
+        '/repos/imrelo/Motrix/releases?1',
+        '/repos/imrelo/Motrix/releases?2',
+      ])
+    )
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
+  it.each(['2.5.2-hls.15', '2.5.2-hotfix.3'])(
+    'preserves explicit override %s without API credentials or requests',
+    async (version) => {
+      const fetchImpl = vi.fn(() => {
+        throw new Error('Manual version must not query GitHub')
+      })
+      await expect(
+        resolveWindowsForkReleaseVersion({
+          packageVersion: options.packageVersion,
+          version,
+          fetchImpl,
+        })
+      ).resolves.toBe(version)
+      expect(fetchImpl).not.toHaveBeenCalled()
+    }
+  )
+
+  it('leaves an invalid explicit override for existing metadata validation', async () => {
+    const version = '2.5.2-hls.1\nINJECTED=true'
+    const fetchImpl = vi.fn()
+    const resolved = await resolveWindowsForkReleaseVersion({
+      ...options,
+      version,
+      fetchImpl,
+    })
+    expect(resolved).toBe(version)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(() =>
+      resolveWindowsForkMetadata({ ...INPUTS, ...options, version: resolved })
+    ).toThrow()
+  })
+
+  it.each(['2.5.2-hls.1', '2.5', '02.5.2', '2.5.2\nINJECTED=true'])(
+    'rejects non-stable source package version %s before API access',
+    async (packageVersion) => {
+      const fetchImpl = vi.fn()
+      await expect(
+        resolveWindowsForkReleaseVersion({
+          ...options,
+          packageVersion,
+          fetchImpl,
+        })
+      ).rejects.toThrow()
+      expect(fetchImpl).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([{ repository: '' }, { token: '' }])(
+    'requires automatic-version API authority: %o',
+    async (missing) => {
+      const fetchImpl = vi.fn()
+      await expect(
+        resolveWindowsForkReleaseVersion({ ...options, ...missing, fetchImpl })
+      ).rejects.toThrow()
+      expect(fetchImpl).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['tags', 'releases'])(
+    'fails closed if the %s inventory request fails',
+    async (route) => {
+      const fetchImpl = vi.fn(async (input: string) =>
+        new URL(input).pathname.endsWith(`/${route}`)
+          ? new Response('Unavailable', { status: 503 })
+          : Response.json([])
+      )
+      await expect(
+        resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+      ).rejects.toThrow()
+    }
+  )
+
+  it.each([
+    { body: null },
+    { body: { message: 'Unexpected object' } },
+    { body: [null] },
+    { body: ['v2.5.2-hls.1'] },
+    { body: [{}] },
+    { body: [{ name: 10, tag_name: 10 }] },
+  ])('rejects invalid inventory data $body', async ({ body }) => {
+    for (const route of ['tags', 'releases']) {
+      const fetchImpl = vi.fn(async (input: string) =>
+        Response.json(new URL(input).pathname.endsWith(`/${route}`) ? body : [])
+      )
+      await expect(
+        resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+      ).rejects.toThrow()
+    }
+  })
+
+  it('does not select a revision from a partial inventory after a later page fails', async () => {
+    const fetchImpl = vi.fn(async (input: string) => {
+      const url = new URL(input)
+      if (url.pathname.endsWith('/releases')) return Response.json([])
+      if (url.searchParams.get('page') === '2')
+        return new Response('Unavailable', { status: 503 })
+      return Response.json(
+        Array.from({ length: 100 }, () => ({ name: 'v2.5.2-hls.8' }))
+      )
+    })
+    await expect(
+      resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+    ).rejects.toThrow()
+  })
+
+  it('fails closed on network and JSON parsing errors', async () => {
+    for (const fetchImpl of [
+      vi.fn(async () => {
+        throw new Error('Network unavailable')
+      }),
+      vi.fn(async () => new Response('{invalid json')),
+    ]) {
+      await expect(
+        resolveWindowsForkReleaseVersion({ ...options, fetchImpl })
+      ).rejects.toThrow()
+    }
+  })
 })
 
 describe('Windows fork release metadata', () => {

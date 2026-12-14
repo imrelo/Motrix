@@ -31,6 +31,27 @@ describe('Windows fork publication boundary', () => {
     }
     expect(workflow.jobs.publish.needs).toEqual(['preflight', 'build'])
     expect(workflow.concurrency['cancel-in-progress']).toBe(false)
+    expect(workflow.concurrency.group).toBe('windows-fork-release')
+  })
+
+  it('resolves an optional version once and passes it to build and publication', () => {
+    expect(workflow.on.workflow_dispatch.inputs.version.required).toBe(false)
+    expect(workflow.on.workflow_dispatch.inputs.version.default).toBe('')
+    expect(workflow['run-name']).toContain('inputs.version ||')
+    const metadata = workflow.jobs.preflight.steps.find(
+      (step: { id?: string }) => step.id === 'metadata'
+    )
+    expect(metadata.run).toBe('node scripts/windows-fork-release.mjs metadata')
+    expect(metadata.env.GH_TOKEN).toBe(expression('github.token'))
+    expect(metadata.env.PACKAGE_FILE).toBe('source/package.json')
+    expect(workflow.jobs.preflight.outputs.version).toBe(
+      expression('steps.metadata.outputs.version')
+    )
+    for (const name of ['build', 'publish']) {
+      expect(workflow.jobs[name].env.RELEASE_VERSION).toBe(
+        expression('needs.preflight.outputs.version')
+      )
+    }
   })
 
   it('builds the pinned source while the publisher executes trusted tooling', () => {
@@ -66,6 +87,16 @@ describe('Windows fork publication boundary', () => {
       'node scripts/windows-fork-release.mjs verify'
     )
     expect(steps[publishIndex].run).toContain("'git/ref/tags/'")
+    expect(steps[publishIndex].run).toContain("'releases/tags/'")
+    const preflightGuard = workflow.jobs.preflight.steps.find(
+      (step: { run?: string }) =>
+        step.run?.includes('Tag/release must be unused')
+    )
+    expect(preflightGuard.run).toContain("'git/ref/tags/'")
+    expect(preflightGuard.run).toContain("'releases/tags/'")
+    expect(preflightGuard.env.RELEASE_TAG).toBe(
+      expression('steps.metadata.outputs.tag')
+    )
     expect(steps[publishIndex].run).toContain('--target "$SOURCE_SHA"')
     expect(steps[publishIndex].run).toContain('--prerelease --latest=false')
     expect(steps[publishIndex].env.GH_TOKEN).toBe(expression('github.token'))
