@@ -1264,7 +1264,7 @@
     "cards": {
       "general": {
         "title": "General",
-        "desc": "Inicio, carpeta de destino predeterminada e integración con el sistema"
+        "desc": "Inicio, cierre y notificaciones"
       },
       "bittorrent": {
         "title": "BitTorrent",
@@ -1284,7 +1284,7 @@
       },
       "downloads": {
         "title": "Descargas",
-        "desc": "Descargas simultáneas, límites de ancho de banda y fiabilidad de la red"
+        "desc": "Carpeta predeterminada, velocidad y conexiones"
       },
       "network": {
         "title": "Red",
