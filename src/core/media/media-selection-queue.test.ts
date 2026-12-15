@@ -118,6 +118,74 @@ function fixture(auto = true) {
   }
 }
 describe('host-owned media selection', () => {
+  it.each(['confirm', 'download', 'timeout'] as const)(
+    'forwards the named default source when starting through %s',
+    async (mode) => {
+      const f = fixture(mode === 'timeout')
+      const url = 'https://plugin.example/episode.html'
+      f.deps.pluginPreview = {
+        supports: (value) => value === url,
+        inspect: vi.fn(async () => ({
+          title: 'Episode',
+          heights: [2160],
+          defaultHeight: 2160,
+          defaultSourceId: 'v2',
+          subtitles: [],
+          sources: [
+            { id: 'v1', label: 'Source V1', height: 2160 },
+            { id: 'v2', label: 'Source V2', height: 2160 },
+          ],
+        })),
+      }
+      const q = f.start(),
+        previewId = randomUUID(),
+        id = randomUUID()
+      const choice = { height: null, subtitles: [] }
+      await q.preview({
+        action: 'inspect',
+        id: previewId,
+        url,
+        explicit: false,
+      })
+      await q.handle({
+        action: 'prepare',
+        requests: [
+          {
+            type: 'http',
+            requestId: id,
+            uris: [url],
+            parseAsVideo: true,
+            saveDir: dir,
+          },
+        ],
+        options: {
+          [id]: {
+            previewId,
+            choice,
+            mode:
+              mode === 'download'
+                ? 'download'
+                : mode === 'timeout'
+                  ? 'wait'
+                  : 'later',
+          },
+        },
+      })
+      if (mode === 'confirm') await q.handle({ action: 'confirm', id, choice })
+      await vi.advanceTimersByTimeAsync(mode === 'timeout' ? 61_000 : 5)
+      expect(f.deps.create).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          requestId: id,
+          uris: [url],
+          parseAsVideo: true,
+          mediaSourceId: 'v2',
+        })
+      )
+      expect(f.deps.create.mock.calls[0][0]).not.toHaveProperty('mediaHeight')
+      expect(f.deps.tool.inspect).not.toHaveBeenCalled()
+    }
+  )
+
   it('keeps same-height named sources distinct through a deferred selection and rejects missing sources', async () => {
     const f = fixture(false)
     const url = 'https://plugin.example/episode.html'
@@ -125,6 +193,7 @@ describe('host-owned media selection', () => {
       title: 'Episode',
       heights: [1080],
       defaultHeight: 1080,
+      defaultSourceId: 'v1',
       subtitles: [],
       sources: [
         { id: 'v1', label: 'Source V1', height: 1080 },

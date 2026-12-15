@@ -406,13 +406,16 @@ export class MediaSelectionQueue {
       })
     } else if (entry.phase === 'starting') {
       const choice = entry.choice ?? defaults
+      const sourceId =
+        choice.sourceId ??
+        (choice.height === null ? entry.catalog?.defaultSourceId : undefined)
       const selectedRequest = { ...req }
       delete selectedRequest.mediaSourceId
       const result = await this.deps.create({
         ...selectedRequest,
         requestId: entry.id,
         ...(choice.height ? { mediaHeight: choice.height } : {}),
-        ...(choice.sourceId ? { mediaSourceId: choice.sourceId } : {}),
+        ...(sourceId ? { mediaSourceId: sourceId } : {}),
       })
       if (result.outcome === 'invalid-source' || result.outcome === 'conflict')
         throw new Error('Media creation failed')
