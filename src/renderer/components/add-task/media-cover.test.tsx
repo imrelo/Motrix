@@ -61,7 +61,7 @@ it('selects named sources independently at the same height and clears a source c
   )
   await userEvent.click(screen.getByRole('combobox', { name: 'Quality' }))
   expect(screen.queryByRole('option', { name: '1080p' })).toBeNull()
-  await userEvent.click(screen.getByRole('option', { name: '1080p V2' }))
+  await userEvent.click(await screen.findByRole('option', { name: '1080p V2' }))
   expect(edit).toHaveBeenLastCalledWith({
     height: null,
     subtitles: [],

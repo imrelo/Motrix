@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: 'Source branch or commit (HLS fix: custom/hls)'
+        description: 'Source branch or commit (defaults to the maintained fork main)'
         required: true
-        default: custom/hls
+        default: main
         type: string
       version:
         description: 'Release version (leave blank for the next HLS revision from source)'
