@@ -1155,10 +1155,12 @@ describe('PluginHost.deactivate — lifecycle wiring', () => {
       setLocale: (locale: SupportedLocale) => i18n.setLanguage(locale),
       onLocaleChange: (h: (lang: string) => void) => i18n.onChange(h),
       flush: () => log.flush(),
+      closeLogs: () => log.close(),
     } as unknown as CapabilityHost
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await capHost.closeLogs?.()
     rmSync(root, { recursive: true, force: true })
   })
 

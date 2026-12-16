@@ -1252,7 +1252,7 @@
     "cards": {
       "general": {
         "title": "Genel",
-        "desc": "Başlangıç, varsayılan kayıt klasörü, sistem entegrasyonu"
+        "desc": "Başlangıç, çıkış ve bildirimler"
       },
       "bittorrent": {
         "title": "BitTorrent",
@@ -1272,7 +1272,7 @@
       },
       "downloads": {
         "title": "İndirmeler",
-        "desc": "Eşzamanlı indirmeler, bant genişliği sınırları, ağ güvenilirliği"
+        "desc": "Varsayılan klasör, hız sınırları ve bağlantılar"
       },
       "network": {
         "title": "Ağ",

@@ -14,9 +14,7 @@ describe('Windows fork publication boundary', () => {
     expect(workflow.jobs.preflight.if).toBe(
       "github.repository == 'imrelo/Motrix' && github.ref == 'refs/heads/main'"
     )
-    expect(workflow.on.workflow_dispatch.inputs.source_ref.default).toBe(
-      'custom/hls'
-    )
+    expect(workflow.on.workflow_dispatch.inputs.source_ref.default).toBe('main')
   })
 
   it('gives write access only to the dependent publisher', () => {

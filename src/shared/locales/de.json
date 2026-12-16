@@ -1252,7 +1252,7 @@
     "cards": {
       "general": {
         "title": "Allgemein",
-        "desc": "Startverhalten, Standardordner, Systemintegration"
+        "desc": "Starten, Beenden und Benachrichtigungen"
       },
       "bittorrent": {
         "title": "BitTorrent",
@@ -1272,7 +1272,7 @@
       },
       "downloads": {
         "title": "Downloads",
-        "desc": "Gleichzeitige Downloads, Bandbreitenlimits, Netzwerkzuverlässigkeit"
+        "desc": "Standardordner, Tempo und Verbindungen"
       },
       "network": {
         "title": "Netzwerk",

@@ -1264,7 +1264,7 @@
     "cards": {
       "general": {
         "title": "Geral",
-        "desc": "Inicialização, pasta de destino padrão, integração com o sistema"
+        "desc": "Inicialização, saída e notificações"
       },
       "bittorrent": {
         "title": "BitTorrent",
@@ -1284,7 +1284,7 @@
       },
       "downloads": {
         "title": "Downloads",
-        "desc": "Downloads simultâneos, limites de banda, confiabilidade da rede"
+        "desc": "Pasta padrão, velocidade e conexões"
       },
       "network": {
         "title": "Rede",
