@@ -1,4 +1,8 @@
 import { analyzeDownloadInput } from '@shared/lib/download-source-input'
+import {
+  isValidHttpHeaderName,
+  isValidHttpHeaderValue,
+} from '@shared/lib/http-header-validation'
 import { MAX_TORRENT_BASE64_SIZE } from '@shared/lib/torrent-meta'
 import { z } from 'zod'
 import { MAX_MIRROR_URIS, type SourceFailure } from './download-source'
@@ -21,18 +25,38 @@ const torrentMetaSchema = z.object({
 
 export { torrentMetaSchema }
 
+const httpHeaderValueSchema = z
+  .string()
+  .refine(isValidHttpHeaderValue, { message: 'Invalid HTTP header value' })
+
 const httpHeaderSchema = z.object({
-  name: z.string().min(1, { message: 'task.add.errors.headerNameRequired' }),
-  value: z.string(),
+  name: z
+    .string()
+    .min(1, { message: 'task.add.errors.headerNameRequired' })
+    .refine(isValidHttpHeaderName, { message: 'Invalid HTTP header name' }),
+  value: httpHeaderValueSchema,
 })
 
 // A blank optional form row is a draft, not an HTTP header.
-const extraHeaderDraftSchema = httpHeaderSchema
-  .extend({ name: z.string() })
+const extraHeaderDraftSchema = z
+  .object({
+    name: z.string(),
+    value: httpHeaderValueSchema,
+  })
   .refine(({ name, value }) => !!name.trim() || !value.trim(), {
     path: ['name'],
     message: 'task.add.errors.headerNameRequired',
   })
+  .refine(
+    ({ name }) => {
+      const trimmedName = name.trim()
+      return !trimmedName || isValidHttpHeaderName(trimmedName)
+    },
+    {
+      path: ['name'],
+      message: 'Invalid HTTP header name',
+    }
+  )
 
 const linksTabSchema = z.object({
   tab: z.literal('links'),
@@ -44,12 +68,16 @@ const linksTabSchema = z.object({
   mediaSelectionId: z.uuid().optional(),
   saveDir: z.string().min(1, { message: 'task.add.errors.saveDirRequired' }),
   filename: z.string().optional(),
+  batchRenameEnabled: z.boolean().optional(),
+  // Draft-only. The preview schema validates the active rule. A hidden draft
+  // must never block an ordinary download.
+  batchRenameRule: z.string().optional(),
   extraHeaders: z.array(extraHeaderDraftSchema).optional(),
   split: z.number().int().min(1).max(128).optional(),
-  userAgent: z.string().optional(),
-  referer: z.string().optional(),
-  cookie: z.string().optional(),
-  authorization: z.string().optional(),
+  userAgent: httpHeaderValueSchema.optional(),
+  referer: httpHeaderValueSchema.optional(),
+  cookie: httpHeaderValueSchema.optional(),
+  authorization: httpHeaderValueSchema.optional(),
   allProxy: z.string().optional(),
   // Draft-only reminder; option values are entered explicitly in the new task.
   legacyRequestOptions: legacyOptionNamesSchema.optional(),
@@ -248,7 +276,12 @@ export type AddTaskUrlParams = z.infer<typeof addTaskUrlParamsSchema>
 // Submission still goes through addTaskFormSchema and taskCreateRequestSchema.
 export const addTaskPrefillSchema = z.discriminatedUnion('tab', [
   linksTabSchema
-    .omit({ parseAsVideoUrl: true, parseAsVideoUrls: true })
+    .omit({
+      parseAsVideoUrl: true,
+      parseAsVideoUrls: true,
+      batchRenameEnabled: true,
+      batchRenameRule: true,
+    })
     .partial()
     .extend({ tab: z.literal('links') })
     .strict(),
@@ -330,24 +363,34 @@ function splitUrlLines(raw: string): string[] {
 /**
  * One request per pasted link line. Each line is an independent download —
  * a magnet line becomes its own bt request, everything else an http request
- * with the shared advanced options. The filename override only applies when
- * exactly one line is present (the same name on several tasks would collide).
+ * with the shared advanced options. A literal filename applies to one file link.
+ * Explicit batch names follow valid non-magnet links in their original order.
  * Mirror semantics (several uris feeding one task) remain available to API
  * callers via the singular converter below.
  */
 export function formValuesToTaskCreateRequests(
-  v: AddTaskFormValues
+  v: AddTaskFormValues,
+  batchNames?: readonly string[]
 ): TaskCreateRequest[] {
   if (v.tab !== 'links') return [formValuesToTaskCreateRequest(v)]
   const analyzed = analyzeDownloadInput(v.urls)
   const lines = analyzed.filter((line) => line.valid).map((line) => line.url)
-  const filename = lines.length === 1 ? v.filename : undefined
+  const fileCount = lines.filter((line) => !line.startsWith('magnet:?')).length
+  const useBatch = v.batchRenameEnabled && fileCount > 1
+  if (useBatch && batchNames?.length !== fileCount)
+    throw new Error('Batch filenames do not match the download list')
+  const names = useBatch
+    ? batchNames
+    : fileCount === 1
+      ? [v.filename]
+      : undefined
+  let fileIndex = 0
   const parseAsVideoUrl = analyzed.length === 1 ? v.parseAsVideoUrl : undefined
   return lines.map((line) =>
     formValuesToTaskCreateRequest({
       ...v,
       urls: line,
-      filename,
+      filename: line.startsWith('magnet:?') ? undefined : names?.[fileIndex++],
       parseAsVideoUrl: v.parseAsVideoUrls?.includes(line)
         ? line
         : parseAsVideoUrl,

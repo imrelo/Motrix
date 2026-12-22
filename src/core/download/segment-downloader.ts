@@ -8,6 +8,7 @@ import type {
   MediaPart,
   SegmentPlan,
 } from '@core/media/segment-plan'
+import { assertValidHttpHeader } from '@shared/lib/http-header-validation'
 import type { TaskConnection } from '@shared/schemas/task-connections'
 import { segmentFraction } from '@shared/utils/media-progress'
 
@@ -154,6 +155,7 @@ function buildHeaders(
   const headers: string[] = []
   // Replay caller-provided headers (Referer, Cookie, etc.)
   for (const [name, value] of Object.entries(requestHeaders)) {
+    assertValidHttpHeader(name, value)
     headers.push(`${name}: ${value}`)
   }
   // Range header for byte-range parts
@@ -759,10 +761,10 @@ export class SegmentDownloader {
           running++
           job.attempt++
           job.downloadSpeed = null
-          const partHeaders = buildHeaders(job.part, headers)
           const operation = (async () => {
             let gid: string
             try {
+              const partHeaders = buildHeaders(job.part, headers)
               if (requestPolicy) admitMediaRequest(job.part.url, requestPolicy)
               gid = await this.aria2.addUri([job.part.url], {
                 ...(taskProxy ? { taskProxy } : {}),
