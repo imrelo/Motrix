@@ -9,7 +9,7 @@ const hostRequire = createRequire(new URL('../../../../package.json', import.met
 const { build } = hostRequire('esbuild')
 const manifest = JSON.parse(await readFile(new URL('../motrix-plugin.json', import.meta.url), 'utf8'))
 
-// Dùng parser thật của host để kiểm tra precedence prerelease và giới hạn phiên bản.
+// Dùng parser thật để xác nhận wildcard chỉ bỏ chặn version của host.
 const result = await build({
   absWorkingDir: hostRoot,
   entryPoints: ['src/core/plugin/manifest/parse.ts'],
@@ -19,31 +19,43 @@ const result = await build({
   format: 'esm',
   logLevel: 'silent',
 })
-const { semverSatisfies } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`)
+const { parseManifest } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`)
 
-test('engine compatibility accepts the targeted HLS line and rejects incompatible hosts', () => {
-  const versions = [
-    ['2.5.1-hls.1', false],
-    ['2.5.1-hls.2', false],
-    ['2.5.1-hls.3', false],
-    ['2.5.1-hls.20+local.1', false],
-    ['2.5.1', false],
-    ['2.5.2-beta.1', false],
-    ['2.5.2-hls.0', false],
-    ['2.5.2-hls.1', false],
-    ['2.5.2-hls.2', false],
-    ['2.5.2-hls.20+local.1', false],
-    ['2.5.2', false],
-    ['2.5.3-hls.1', false],
-    ['2.6.0-beta.1', false],
-    ['2.6.0-hls.0', false],
-    ['2.6.0-hls.1', true],
-    ['2.6.0-hls.2', true],
-    ['2.6.0-hls.20+local.1', true],
-    ['2.6.0', false],
-    ['2.6.1-hls.1', false],
-  ]
-  for (const [version, expected] of versions) {
-    assert.equal(semverSatisfies(version, manifest.engines.motrix), expected, version)
+function parse(candidate = manifest, hostVersion = '2.7.1-hls.1') {
+  return parseManifest(JSON.stringify(candidate), { hostVersion, origin: 'community' })
+}
+
+test('the plugin manifest admits old, current and future host versions without a version gate', () => {
+  for (const hostVersion of [
+    '2.5.2-hls.1',
+    '2.6.0-beta.1',
+    '2.6.0-hls.1',
+    '2.6.1-hls.1',
+    '2.7.1-hls.1',
+    '2.7.1',
+    '3.0.0-hls.1',
+    '3.0.0',
+  ]) {
+    const result = parse(manifest, hostVersion)
+    assert.equal(result.manifest.id, manifest.id, hostVersion)
+    assert.equal(result.manifest.version, manifest.version, hostVersion)
   }
+})
+
+test('the host still requires the engines manifest field', () => {
+  const candidate = structuredClone(manifest)
+  delete candidate.engines
+  assert.throws(() => parse(candidate), /manifest failed schema validation/)
+})
+
+test('wildcard host compatibility does not bypass permission validation', () => {
+  const candidate = structuredClone(manifest)
+  candidate.permissions = ['http invalid']
+  assert.throws(() => parse(candidate), /manifest failed schema validation/)
+})
+
+test('wildcard host compatibility does not bypass the command namespace boundary', () => {
+  const candidate = structuredClone(manifest)
+  candidate.contributes.commands[0].id = 'another.plugin.preview'
+  assert.throws(() => parse(candidate), /must start with/)
 })

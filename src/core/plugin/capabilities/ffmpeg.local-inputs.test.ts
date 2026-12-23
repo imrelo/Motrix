@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import {
   mkdir,
@@ -35,6 +35,7 @@ describe.skipIf(!process.env.MOTRIX_TEST_FFMPEG)(
     let privateDir: string
     const run = (...args: string[]) =>
       execFileSync(binaryPath, ['-loglevel', 'error', ...args], {
+        cwd: privateDir,
         timeout: 15_000,
       })
 
@@ -127,12 +128,16 @@ describe.skipIf(!process.env.MOTRIX_TEST_FFMPEG)(
       'rejects indirect input %s during both probe and merge',
       async (name) => {
         const input = path.join(allowed, name)
-        // Prove the fixture actually exposes video without the manual policy.
-        expect(
-          (await host.probe({ path: input })).streams.some(
-            (s) => s.type === 'video'
-          )
-        ).toBe(true)
+        // Xác nhận fixture đọc được trực tiếp, trước khi host áp policy.
+        const unrestricted = spawnSync(binaryPath, ['-nostdin', '-i', input], {
+          cwd: dir,
+          encoding: 'utf8',
+          timeout: 15_000,
+          windowsHide: true,
+        })
+        expect(unrestricted.error).toBeUndefined()
+        expect(unrestricted.signal).toBeNull()
+        expect(unrestricted.stderr).toMatch(/Stream #.*Video:/)
         expect(
           (await host.probe({ path: input, localOnly: true })).streams
         ).toEqual([])

@@ -21,6 +21,7 @@
 // 14. mergeStreams builds expected argv with two -i flags
 
 import { EventEmitter } from 'node:events'
+import path from 'node:path'
 import {
   afterEach,
   beforeEach,
@@ -76,6 +77,8 @@ const AVAILABLE_DETECT: FfmpegDetection = {
 const UNAVAILABLE_DETECT: FfmpegDetection = {
   available: false,
 }
+
+const localPath = (filename: string) => path.resolve(filename)
 
 describe('FFmpeg managed pre-spawn trust guard', () => {
   it('ignores an older probe failure and clears availability only for the latest failed probe', async () => {
@@ -161,7 +164,7 @@ describe('FFmpeg managed pre-spawn trust guard', () => {
     await expect(
       host.run({ argv: [], outputPath: '/output' }).result
     ).rejects.toThrow()
-    await expect(host.probe({ path: '/input' })).rejects.toThrow(
+    await expect(host.probe({ path: localPath('input') })).rejects.toThrow(
       'integrity check'
     )
     expect(validateBinaryPath).toHaveBeenCalledTimes(2)
@@ -225,14 +228,19 @@ describe('FfmpegCapabilityHost — unavailable', () => {
   })
 
   it('transcode result rejects with plugin.capability.unavailable', async () => {
-    const handle = host.transcode({ input: '/in.mp4', output: '/out.mp4' })
+    const handle = host.transcode({
+      input: localPath('in.mp4'),
+      output: localPath('out.mp4'),
+    })
     await expect(handle.result).rejects.toMatchObject({
       code: 'plugin.capability.unavailable',
     })
   })
 
   it('probe rejects with plugin.capability.unavailable', async () => {
-    await expect(host.probe({ path: '/in.mp4' })).rejects.toMatchObject({
+    await expect(
+      host.probe({ path: localPath('in.mp4') })
+    ).rejects.toMatchObject({
       code: 'plugin.capability.unavailable',
     })
   })
@@ -260,7 +268,7 @@ describe('FfmpegCapabilityHost — probe', () => {
           spawnMock as unknown as typeof import('node:child_process').spawn,
       })
       const result = host.probe({
-        path: '/in.mp4',
+        path: localPath('in.mp4'),
         signal: controller.signal,
         localOnly: true,
       })
@@ -294,7 +302,7 @@ describe('FfmpegCapabilityHost — probe', () => {
     })
     await expect(
       host.probe({
-        path: '/in.mp4',
+        path: localPath('in.mp4'),
         signal: AbortSignal.abort(),
         localOnly: true,
       })
@@ -308,17 +316,25 @@ describe('FfmpegCapabilityHost — probe', () => {
       spawnFn:
         spawnMock as unknown as typeof import('node:child_process').spawn,
     })
-    const p = host.probe({ path: '/in.mp4' })
+    const p = host.probe({ path: localPath('in.mp4') })
     // Probe must read metadata from the header only: `ffmpeg -i <path>` prints
     // stream info then exits. The old `-f null -` forced a full decode that
     // burned minutes and tripped the 30s timeout on exactly the large files
     // plugins need duration for.
     expect(spawnMock).toHaveBeenCalledWith(
       '/usr/bin/ffmpeg',
-      ['-i', '/in.mp4'],
+      [
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
+        '-i',
+        localPath('in.mp4'),
+      ],
       expect.objectContaining({ stdio: ['ignore', 'pipe', 'pipe'] })
     )
-    proc._emitStderr("Input #0, mov,mp4,m4a, from '/in.mp4':")
+    proc._emitStderr(`Input #0, mov,mp4,m4a, from '${localPath('in.mp4')}':`)
     proc._emitStderr(
       '  Duration: 00:00:10.00, start: 0.000000, bitrate: 1149 kb/s'
     )
@@ -336,7 +352,10 @@ describe('FfmpegCapabilityHost — probe', () => {
       spawnFn:
         spawnMock as unknown as typeof import('node:child_process').spawn,
     })
-    const pending = host.probe({ path: '/playlist.m3u8', localOnly: true })
+    const pending = host.probe({
+      path: localPath('playlist.m3u8'),
+      localOnly: true,
+    })
     const argv = spawnMock.mock.calls[0][1] as string[]
     expect(argv.slice(0, argv.indexOf('-i'))).toEqual([
       '-nostdin',
@@ -682,19 +701,35 @@ describe('FfmpegCapabilityHost — helpers', () => {
   })
 
   it('transcode: default codecs', () => {
-    host.transcode({ input: '/in.mp4', output: '/out.mp4' })
+    host.transcode({ input: localPath('in.mp4'), output: localPath('out.mp4') })
     proc._close(0)
     expect(spawnMock).toHaveBeenCalledWith(
       '/usr/bin/ffmpeg',
-      ['-i', '/in.mp4', '-c:v', 'libx264', '-c:a', 'aac', '-y', '/out.mp4'],
+      [
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
+        '-i',
+        localPath('in.mp4'),
+        '-c:v',
+        'libx264',
+        '-c:a',
+        'aac',
+        '-protocol_whitelist',
+        'file',
+        '-y',
+        localPath('out.mp4'),
+      ],
       expect.any(Object)
     )
   })
 
   it('transcode: custom codecs', () => {
     host.transcode({
-      input: '/in.mp4',
-      output: '/out.webm',
+      input: localPath('in.mp4'),
+      output: localPath('out.webm'),
       videoCodec: 'libvpx-vp9',
       audioCodec: 'libopus',
     })
@@ -702,64 +737,136 @@ describe('FfmpegCapabilityHost — helpers', () => {
     expect(spawnMock).toHaveBeenCalledWith(
       '/usr/bin/ffmpeg',
       [
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
         '-i',
-        '/in.mp4',
+        localPath('in.mp4'),
         '-c:v',
         'libvpx-vp9',
         '-c:a',
         'libopus',
+        '-protocol_whitelist',
+        'file',
         '-y',
-        '/out.webm',
+        localPath('out.webm'),
       ],
       expect.any(Object)
     )
   })
 
   it('extractAudio: mp3 → libmp3lame', () => {
-    host.extractAudio({ input: '/in.mp4', output: '/out.mp3', codec: 'mp3' })
-    proc._close(0)
-    expect(spawnMock).toHaveBeenCalledWith(
-      '/usr/bin/ffmpeg',
-      ['-i', '/in.mp4', '-vn', '-c:a', 'libmp3lame', '-y', '/out.mp3'],
-      expect.any(Object)
-    )
-  })
-
-  it('extractAudio: aac → aac', () => {
-    host.extractAudio({ input: '/in.mp4', output: '/out.aac', codec: 'aac' })
-    proc._close(0)
-    expect(spawnMock).toHaveBeenCalledWith(
-      '/usr/bin/ffmpeg',
-      ['-i', '/in.mp4', '-vn', '-c:a', 'aac', '-y', '/out.aac'],
-      expect.any(Object)
-    )
-  })
-
-  it('extractAudio: wav → pcm_s16le', () => {
-    host.extractAudio({ input: '/in.mp4', output: '/out.wav', codec: 'wav' })
-    proc._close(0)
-    expect(spawnMock).toHaveBeenCalledWith(
-      '/usr/bin/ffmpeg',
-      ['-i', '/in.mp4', '-vn', '-c:a', 'pcm_s16le', '-y', '/out.wav'],
-      expect.any(Object)
-    )
-  })
-
-  it('mergeStreams: correct argv with two -i', () => {
-    host.mergeStreams({
-      videoInput: '/v.mp4',
-      audioInput: '/a.mp3',
-      output: '/out.mp4',
+    host.extractAudio({
+      input: localPath('in.mp4'),
+      output: localPath('out.mp3'),
+      codec: 'mp3',
     })
     proc._close(0)
     expect(spawnMock).toHaveBeenCalledWith(
       '/usr/bin/ffmpeg',
       [
         '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
         '-i',
-        '/v.mp4',
+        localPath('in.mp4'),
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-protocol_whitelist',
+        'file',
+        '-y',
+        localPath('out.mp3'),
+      ],
+      expect.any(Object)
+    )
+  })
+
+  it('extractAudio: aac → aac', () => {
+    host.extractAudio({
+      input: localPath('in.mp4'),
+      output: localPath('out.aac'),
+      codec: 'aac',
+    })
+    proc._close(0)
+    expect(spawnMock).toHaveBeenCalledWith(
+      '/usr/bin/ffmpeg',
+      [
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
         '-i',
-        '/a.mp3',
+        localPath('in.mp4'),
+        '-vn',
+        '-c:a',
+        'aac',
+        '-protocol_whitelist',
+        'file',
+        '-y',
+        localPath('out.aac'),
+      ],
+      expect.any(Object)
+    )
+  })
+
+  it('extractAudio: wav → pcm_s16le', () => {
+    host.extractAudio({
+      input: localPath('in.mp4'),
+      output: localPath('out.wav'),
+      codec: 'wav',
+    })
+    proc._close(0)
+    expect(spawnMock).toHaveBeenCalledWith(
+      '/usr/bin/ffmpeg',
+      [
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
+        '-i',
+        localPath('in.mp4'),
+        '-vn',
+        '-c:a',
+        'pcm_s16le',
+        '-protocol_whitelist',
+        'file',
+        '-y',
+        localPath('out.wav'),
+      ],
+      expect.any(Object)
+    )
+  })
+
+  it('mergeStreams: correct argv with two -i', () => {
+    host.mergeStreams({
+      videoInput: localPath('v.mp4'),
+      audioInput: localPath('a.mp3'),
+      output: localPath('out.mp4'),
+    })
+    proc._close(0)
+    expect(spawnMock).toHaveBeenCalledWith(
+      '/usr/bin/ffmpeg',
+      [
+        '-nostdin',
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
+        '-i',
+        localPath('v.mp4'),
+        '-protocol_whitelist',
+        'file',
+        '-format_whitelist',
+        'mov,matroska,webm,avi,mpegts,mpegvideo,mpeg,aac,mp3,flac,ogg,wav,flv',
+        '-i',
+        localPath('a.mp3'),
         '-map',
         '0:v:0',
         '-map',
@@ -768,18 +875,62 @@ describe('FfmpegCapabilityHost — helpers', () => {
         'copy',
         '-c:a',
         'copy',
+        '-protocol_whitelist',
+        'file',
         '-y',
-        '/out.mp4',
+        localPath('out.mp4'),
       ],
       expect.any(Object)
     )
   })
 
+  it('blocks protocol URIs, rawvideo codec, image2 % templates, and strips FFREPORT', async () => {
+    await expect(
+      host.probe({ path: 'http://127.0.0.1:8080/secret' })
+    ).rejects.toMatchObject({ code: 'plugin.ffmpeg.invalid_path' })
+    expect(() =>
+      host.transcode({
+        input: localPath('in.mp4'),
+        output: 'tee:/tmp/a.mp4|/tmp/pwn.sh',
+      })
+    ).toThrow(/safe absolute local path/)
+    expect(() =>
+      host.transcode({
+        input: localPath('in.mp4'),
+        output: localPath('out.mp4'),
+        videoCodec: 'rawvideo',
+      })
+    ).toThrow(/Unsupported video codec/)
+    expect(() =>
+      host.generateThumbnail({
+        input: localPath('in.mp4'),
+        output: localPath('thumb_%03d.jpg'),
+      })
+    ).toThrow(/format specifiers/)
+
+    const prevReport = process.env.FFREPORT
+    process.env.FFREPORT = 'file=/tmp/leaked.log'
+    try {
+      host.transcode({
+        input: localPath('in.mp4'),
+        output: localPath('out.mp4'),
+      })
+      proc._close(0)
+      const spawnOpts = spawnMock.mock.calls.at(-1)?.[2] as {
+        env?: Record<string, string | undefined>
+      }
+      expect(spawnOpts?.env?.FFREPORT).toBeUndefined()
+    } finally {
+      if (prevReport === undefined) delete process.env.FFREPORT
+      else process.env.FFREPORT = prevReport
+    }
+  })
+
   it('mergeStreams: constrains both local inputs independently', async () => {
     const operation = host.mergeStreams({
-      videoInput: '/v.mp4',
-      audioInput: '/a.mp3',
-      output: '/out.mp4',
+      videoInput: localPath('v.mp4'),
+      audioInput: localPath('a.mp3'),
+      output: localPath('out.mp4'),
       localOnly: true,
     })
     const argv = spawnMock.mock.calls[0][1] as string[]
@@ -796,7 +947,10 @@ describe('FfmpegCapabilityHost — helpers', () => {
   })
 
   it('generateThumbnail: has -ss and -frames:v 1', () => {
-    host.generateThumbnail({ input: '/in.mp4', output: '/thumb.jpg' })
+    host.generateThumbnail({
+      input: localPath('in.mp4'),
+      output: localPath('thumb.jpg'),
+    })
     proc._close(0)
     const args = spawnMock.mock.calls[0][1] as string[]
     expect(args).toContain('-ss')
@@ -806,7 +960,10 @@ describe('FfmpegCapabilityHost — helpers', () => {
   })
 
   it('generateThumbnail: default timestampSec is 1', () => {
-    host.generateThumbnail({ input: '/in.mp4', output: '/thumb.jpg' })
+    host.generateThumbnail({
+      input: localPath('in.mp4'),
+      output: localPath('thumb.jpg'),
+    })
     proc._close(0)
     const args = spawnMock.mock.calls[0][1] as string[]
     expect(args[args.indexOf('-ss') + 1]).toBe('1')
@@ -814,8 +971,8 @@ describe('FfmpegCapabilityHost — helpers', () => {
 
   it('generateThumbnail: -vf scale with both dimensions', () => {
     host.generateThumbnail({
-      input: '/in.mp4',
-      output: '/thumb.jpg',
+      input: localPath('in.mp4'),
+      output: localPath('thumb.jpg'),
       width: 320,
       height: 240,
     })
@@ -827,8 +984,8 @@ describe('FfmpegCapabilityHost — helpers', () => {
 
   it('generateThumbnail: -1 for missing dimension', () => {
     host.generateThumbnail({
-      input: '/in.mp4',
-      output: '/thumb.jpg',
+      input: localPath('in.mp4'),
+      output: localPath('thumb.jpg'),
       width: 320,
     })
     proc._close(0)

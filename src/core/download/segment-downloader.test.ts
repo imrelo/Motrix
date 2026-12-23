@@ -1149,6 +1149,40 @@ describe('SegmentDownloader', () => {
     await runPromise
   })
 
+  it.each([
+    ['invalid name', 'Bad Header', 'value'],
+    ['CRLF injection', 'Referer', 'https://example.com\r\nCookie: sid=abc'],
+    ['NUL', 'Cookie', 'sid=abc\0'],
+    ['Unicode line separator', 'Cookie', 'sid=abc\u2028injected'],
+  ])(
+    'rejects %s headers without leaking a shared slot',
+    async (_, name, value) => {
+      const fake = makeFakeAria2()
+      const slots = new SegmentDownloadSlots(1)
+      const stopPolling = vi.fn()
+      const dl = new SegmentDownloader({
+        aria2: fake.aria2,
+        tmpDir: TMP,
+        slots,
+        pollScheduler: () => stopPolling,
+      })
+
+      await expect(
+        dl.run(
+          makePlan({ segments: [{ url: 'https://cdn.example/seg.ts' }] }),
+          { [name]: value },
+          () => {}
+        )
+      ).rejects.toBeInstanceOf(TypeError)
+
+      expect(fake.addUriCalls).toHaveLength(0)
+      expect(dl.getActiveGidCount()).toBe(0)
+      expect(slots.acquire()).toBe(true)
+      slots.release()
+      expect(stopPolling).toHaveBeenCalledOnce()
+    }
+  )
+
   it('(e) onError triggers a retry and rejects after the cap', async () => {
     const fake = makeFakeAria2()
     const dl = new SegmentDownloader({
