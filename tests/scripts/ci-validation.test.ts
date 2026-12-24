@@ -59,7 +59,7 @@ describe('CI scope selection', () => {
       )
     }
   })
-  it('keeps three native OS targets for presentation-only PRs', () => {
+  it('keeps the presentation package targets for PRs without macOS arm64', () => {
     const plan = createCiPlan('pull_request', uiFiles)
     expect(plan).toMatchObject({
       profile: 'ui',
@@ -69,7 +69,7 @@ describe('CI scope selection', () => {
     })
     expect(
       plan.package_matrix.include.map((entry: any) => entry.target).sort()
-    ).toEqual(['darwin-arm64', 'linux-x64', 'win32-x64'])
+    ).toEqual(['linux-x64', 'win32-x64'])
   })
 
   it.each([
@@ -103,8 +103,10 @@ describe('CI scope selection', () => {
       distributions: true,
       installers: true,
     })
-    expect(plan.package_matrix.include).toEqual(PACKAGE_TARGETS)
-    expect(plan.package_matrix.include).toHaveLength(6)
+    expect(plan.package_matrix.include).toEqual(
+      PACKAGE_TARGETS.filter((target: any) => target.target !== 'darwin-arm64')
+    )
+    expect(plan.package_matrix.include).toHaveLength(5)
   })
 
   it.each(['push', 'schedule', 'workflow_dispatch', 'merge_group', 'unknown'])(
@@ -113,6 +115,12 @@ describe('CI scope selection', () => {
       expect(createCiPlan(event, uiFiles).profile).toBe('full')
     }
   )
+
+  it('includes the macOS arm64 package smoke in manually dispatched runs', () => {
+    expect(
+      createCiPlan('workflow_dispatch', uiFiles).package_matrix.include
+    ).toEqual(PACKAGE_TARGETS)
+  })
 
   it.each([undefined, []])(
     'falls back to full validation when comparison is unavailable',

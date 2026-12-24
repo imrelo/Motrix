@@ -44,15 +44,18 @@ export function createCiPlan(eventName, files) {
           file
         )
     )
+  const packageTargets = PACKAGE_TARGETS.filter(
+    (target) =>
+      (full || UI_TARGETS.has(target.target)) &&
+      (eventName === 'workflow_dispatch' || target.target !== 'darwin-arm64')
+  )
   return {
     profile: ui ? 'ui' : 'full',
     distributions: full,
     installers: full,
     filesystems,
     package_matrix: {
-      include: PACKAGE_TARGETS.filter(
-        (target) => full || UI_TARGETS.has(target.target)
-      ),
+      include: packageTargets,
     },
   }
 }
